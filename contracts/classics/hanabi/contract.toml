@@ -2,12 +2,14 @@
 id = "classics/hanabi"
 number = 9
 category = "Commons & Coordination"
-version = "0.0.1"
-status = "skeleton"
-review = "unstarted"
+version = "0.1.0"
+status = "draft"
+review = "single_model_draft"
 seats = 3
 website = "https://teamworkbench.ai/#hanabi-cooperative-deduction"
-description = "Purely cooperative card game where every agent sees everyone else's hand except its own under a tight hint-token budget—testing pragmatic Theory of Mind and zero-shot cross-play."
+description = "Purely cooperative card game where every agent sees everyone else's hand except its own under a tight hint-token budget—testing pragmatic Theory of Mind and zero-shot cross-play (verbatim DeepMind Hanabi Learning Environment port)."
 
-# [params]
-# Define default contract parameters here once implemented.
+[params]
+preset = "Hanabi-Full"            # Hanabi-Full | Hanabi-Full-Minimal | Hanabi-Compact | Hanabi-Small | Hanabi-Very-Small
+n_seats = 3                       # cooperative players, 2..5 (5 cards for 2-3p, 4 cards for 4-5p)
+random_start_player = false       # whether to randomize the opening player from the trial seed

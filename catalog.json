@@ -143,13 +143,13 @@
     "category": "Commons & Coordination",
     "institution": "DeepMind / CMU",
     "year": 2020,
-    "agents_seats": "3–5 agents",
+    "agents_seats": "2–5 agents",
     "default_seats": 3,
-    "status": "skeleton",
-    "review": "unstarted",
+    "status": "draft",
+    "review": "single_model_draft",
     "path": "contracts/classics/hanabi",
     "website": "https://teamworkbench.ai/#hanabi-cooperative-deduction",
-    "license": null,
+    "license": "Apache-2.0",
     "repo_url": "https://github.com/google-deepmind/hanabi-learning-environment"
   },
   {
