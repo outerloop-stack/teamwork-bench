@@ -58,13 +58,13 @@
     "category": "Commons & Coordination",
     "institution": "Anthropic Fellows",
     "year": 2026,
-    "agents_seats": "4–32 agents",
+    "agents_seats": "4–16 agents (team, team_silent, coordinator, solo)",
     "default_seats": 4,
-    "status": "skeleton",
-    "review": "unstarted",
+    "status": "draft",
+    "review": "single_model_draft",
     "path": "contracts/anthropic-fellows/mamubench_async",
     "website": "https://teamworkbench.ai/#mamubench-async-queue",
-    "license": null,
+    "license": "MIT",
     "repo_url": "https://github.com/safety-research/MAMUBench"
   },
   {

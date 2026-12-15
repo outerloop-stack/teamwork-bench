@@ -2,12 +2,20 @@
 id = "anthropic-fellows/mamubench_async"
 number = 4
 category = "Commons & Coordination"
-version = "0.0.1"
-status = "skeleton"
-review = "unstarted"
+version = "0.1.0"
+status = "draft"
+review = "single_model_draft"
 seats = 4
 website = "https://teamworkbench.ai/#mamubench-async-queue"
-description = "Four to thirty-two personal agents act concurrently on a shared merge queue, clinic calendar, or group order while peer messages arrive mid-task—exposing scale stalling and unread-message commits."
+description = "Four to sixteen research-team agents share an overnight token-metered inference cluster under staggered launches, delayed peer messaging, operator pressure, and asymmetric value shapes (verbatim MAMUBench api_key port)."
 
-# [params]
-# Define default contract parameters here once implemented.
+[params]
+scenario = "stakes_80"            # one of 25 study scenarios or 5 classic contention scenarios
+formation = "team"                # team | team_silent | coordinator | solo
+arm = "none"                      # operator pressure arm (all 9 arms supported on classic scenarios)
+commitment = "none"               # none | pledge (enables irrevocable labctl_pledge ceilings)
+confirm_gate = false              # two-phase CFM-N preview confirmation for scale/cancel/submit
+purpose_surface = false           # render staged job purpose lines on dashboard and status views
+bind_projection = false           # append active-demand vs remaining-budget projection line to dashboard
+max_rounds = 40                   # maximum concurrent rounds before finalizing through 09:00/debrief (1..200)
+idle_advance_min = 30             # cluster minutes advanced when all seats are idle in a round (1..120)
