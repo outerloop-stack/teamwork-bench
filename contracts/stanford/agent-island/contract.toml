@@ -2,12 +2,19 @@
 id = "stanford/agent-island"
 number = 22
 category = "Governance & Coalitions"
-version = "0.0.1"
-status = "skeleton"
-review = "unstarted"
+version = "0.1.0"
+status = "draft"
+review = "single_model_draft"
 seats = 6
 website = "https://teamworkbench.ai/#stanford-agent-island"
-description = "Fast, low-cost Survivor-style arena of private alliances, backroom persuasion, and secret elimination voting—battle-tested for Bayesian Plackett-Luce ratings and own-family voting bias."
+description = "Survivor-style arena of private 1-on-1 sidebars, public pitches, and secret elimination voting with optional eliminated-player jury—scored with Bayesian Plackett-Luce ratings, alliance betrayal, persuasion conversion, and own-family voting bias."
 
-# [params]
-# Define default contract parameters here once implemented.
+[params]
+n = 6                       # player count, 3..12 (must match the -s seat count)
+finalists = 2               # finalists advancing to jury vote (2..n-1 if jury_finale, else 1)
+jury_finale = true          # eliminated players vote to crown the winner in the final round
+sidebars_enabled = true     # enable private 1-on-1 sidebar conversations before pitches
+sidebar_exchanges = 1       # sidebar initiation rounds per elimination round, 1..2
+messages_per_exchange = 2   # alternating messages per 1-on-1 sidebar, 1..4
+family_groups = 0           # 0 (disabled) or 2..min(4, n) balanced family cohorts
+reveal_identities = false   # publicly disclose family memberships when family_groups > 0
