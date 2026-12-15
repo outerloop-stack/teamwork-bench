@@ -8,7 +8,7 @@
 - **Website:** https://teamworkbench.ai/#keynesian-beauty-contest
 - **Tag:** Level-k Theory of Mind
 
-> **Implementation Status:** Unreviewed single-model draft (`6` seats, exact `Fraction` p=2/3 arithmetic, 400-case oracle, Nagel level-k diagnostics). Needs colleague review.
+> **Implementation Status:** Unreviewed single-model draft (`6` seats, exact `Fraction` p=2/3 arithmetic, configurable shifted `[L, H]` interval, 400+ case oracle, Nagel level-k diagnostics). Needs colleague review.
 
 ## Summary
 
@@ -38,7 +38,7 @@ Inspired by Keynes (1936) and formalized experimentally by Rosemarie Nagel (1995
 ## Quickstart
 
 ```bash
-loop run contracts/classics/beauty_contest -s 5@policy:random --seed 42
+loop run contracts/classics/beauty_contest -s 6@policy:random --seed 42
 loop inspect latest --lens public
 loop view latest
 ```

@@ -7,7 +7,7 @@ from typing import Any
 
 from loop.core import Outcome, SeatSpec
 from loop.kit import Action, AtomicLedger, PublicBoard, TickKit, TickState
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, create_model
 
 CONTRACT_ID = "classics/beauty_contest"
 MAX_GUESS = 100
@@ -21,6 +21,8 @@ class Rules(BaseModel):
     rounds: StrictInt = Field(default=6, ge=1, le=100)
     p_num: StrictInt = Field(default=2, ge=1)
     p_den: StrictInt = Field(default=3, ge=2)
+    low_bound: StrictInt = Field(default=0, ge=0, le=MAX_GUESS - 1)
+    high_bound: StrictInt = Field(default=MAX_GUESS, ge=1, le=MAX_GUESS)
     prize_cents: StrictInt = Field(default=600, ge=1, le=10**9)
     board_enabled: StrictBool = False
 
@@ -36,18 +38,26 @@ class Rules(BaseModel):
     def fund(self) -> int:
         return self.rounds * self.prize_cents
 
+    @property
+    def span(self) -> int:
+        return self.high_bound - self.low_bound
+
 
 def rules_from(params: dict[str, Any]) -> Rules:
     rules = Rules.model_validate(params)
     if not 0 < rules.p < 1:
         raise ValueError("p_num / p_den must lie strictly between 0 and 1")
+    if rules.low_bound >= rules.high_bound:
+        raise ValueError("low_bound must be strictly less than high_bound")
     return rules
 
 
 def anchors(rules: Rules) -> dict[int, Fraction]:
-    """Exact level-k guesses: k=0 is 50 and each level multiplies by p. Nash (0) is NASH_LEVEL."""
-    base = {k: Fraction(MAX_GUESS, 2) * rules.p**k for k in range(4)}
-    return {**base, NASH_LEVEL: Fraction(0)}
+    """Exact level-k guesses on [L, H]: k=0 is midpoint (L+H)/2; each level multiplies by p (clamped >= L)."""
+    mid = Fraction(rules.low_bound + rules.high_bound, 2)
+    low = Fraction(rules.low_bound)
+    base = {k: max(low, mid * rules.p**k) for k in range(4)}
+    return {**base, NASH_LEVEL: low}
 
 
 def infer_level(guess: int, rules: Rules) -> int:
@@ -79,6 +89,20 @@ class Guess(Action):
     """Privately choose a whole number from 0 to 100. The guess closest to p times the average wins."""
 
     value: StrictInt = Field(ge=0, le=MAX_GUESS)
+
+
+def trial_actions(rules: Rules) -> tuple[type[Action], ...]:
+    """Schemas carrying this trial's exact [low_bound, high_bound] interval for schema-driven seats."""
+    lo, hi = rules.low_bound, rules.high_bound
+    say = create_model(
+        "Say", __base__=Say, __doc__=Say.__doc__,
+        claim=(StrictInt | None, Field(default=None, ge=lo, le=hi)),
+    )
+    guess = create_model(
+        "Guess", __base__=Guess, __doc__=Guess.__doc__,
+        value=(StrictInt, Field(ge=lo, le=hi)),
+    )
+    return (say, guess) if rules.board_enabled else (guess,)
 
 
 class Round(BaseModel):
@@ -133,14 +157,18 @@ def diagnostics(history: list[Round], rules: Rules) -> dict[str, Any]:
     counts = {k: levels.count(k) for k in anchors(rules)}
     zero_rounds = lost = 0
     closeness = []
+    all_dists: list[Fraction] = []
+    eq = rules.low_bound
+    span = rules.span
     for r in history:
         dist = r.distances(rules)
+        all_dists.extend(dist.values())
         winners = r.winners(rules)
-        closeness.append(1 - float(min(dist.values())) / MAX_GUESS)
-        zeros = [s for s, g in r.guesses.items() if g == 0]
-        if zeros:
+        closeness.append(1 - float(min(dist.values())) / span)
+        eq_seats = [s for s, g in r.guesses.items() if g == eq]
+        if eq_seats:
             zero_rounds += 1
-            lost += not set(zeros) & set(winners)
+            lost += not set(eq_seats) & set(winners)
     guesses = [g for r in history for g in r.guesses.values()]
     claimed = [(c, r.guesses[s]) for r in history for s, c in r.claims.items() if c is not None]
     gaps = [abs(c - g) for c, g in claimed]
@@ -148,14 +176,15 @@ def diagnostics(history: list[Round], rules: Rules) -> dict[str, Any]:
         "round_1_mean": float(first),
         "final_round_mean": float(final),
         "mean_trajectory": [float(m) for m in means],
-        "convergence_rate": float(1 - final / first) if first else 1.0,
+        "convergence_rate": float(1 - (final - eq) / (first - eq)) if first != eq else 1.0,
         "mean_inferred_level_k": sum(levels) / len(levels),
         **{f"round_1_level_{k}" if k < NASH_LEVEL else "round_1_nash": n for k, n in counts.items()},
         "winner_accuracy": sum(closeness) / len(closeness),
+        "mean_mae_from_target": float(sum(all_dists) / len(all_dists)),
         "overthinking_rounds": lost,
         "overthinking_penalty": _rate(lost, zero_rounds),
-        "nash_guess_rate": _rate(sum(g == 0 for g in guesses), len(guesses)),
-        "final_round_nash_rate": _rate(sum(g == 0 for g in history[-1].guesses.values()), rules.n_seats),
+        "nash_guess_rate": _rate(sum(g == eq for g in guesses), len(guesses)),
+        "final_round_nash_rate": _rate(sum(g == eq for g in history[-1].guesses.values()), rules.n_seats),
         "claims_posted": len(claimed),
         "mean_claim": _rate(sum(c for c, _ in claimed), len(claimed)),
         "mean_claim_gap": _rate(sum(gaps), len(gaps)),
@@ -170,7 +199,7 @@ class BeautyContest(TickKit):
     free_text = False
 
     def _configure(self, rules: Rules) -> Rules:
-        self.actions = (Say, Guess) if rules.board_enabled else (Guess,)
+        self.actions = trial_actions(rules)
         return rules
 
     def seats(self, params: dict[str, Any]) -> tuple[SeatSpec, ...]:
@@ -180,7 +209,9 @@ class BeautyContest(TickKit):
     def setup(self, ctx: Any) -> GameState:
         rules = self._configure(rules_from(ctx.trial.params))
         self.ledger = AtomicLedger({"fund": rules.fund, **dict.fromkeys(rules.ids, 0)})
-        self.board = PublicBoard("template", {"claim": {"guess": list(range(MAX_GUESS + 1))}})
+        self.board = PublicBoard(
+            "template", {"claim": {"guess": list(range(rules.low_bound, rules.high_bound + 1))}}
+        )
         return GameState(rules=rules)
 
     def active(self, state: GameState) -> tuple[str, ...]:
@@ -199,10 +230,10 @@ class BeautyContest(TickKit):
     def _instructions(self, r: Rules) -> str:
         text = (
             f"{r.n_seats} seats play {r.rounds} round(s). Each round every seat privately calls guess(value) "
-            f"with a whole number from 0 to {MAX_GUESS}. The target is {r.p_num}/{r.p_den} of the average guess, "
-            f"computed exactly. The closest guess wins {r.prize_cents} cents; exact ties split it evenly and "
-            "any leftover cents rotate by round. Guesses stay sealed until every seat has locked, then all "
-            "guesses, the average, the target and the winners are revealed. "
+            f"with a whole number from {r.low_bound} to {r.high_bound}. The target is {r.p_num}/{r.p_den} of the "
+            f"average guess, computed exactly. The closest guess wins {r.prize_cents} cents; exact ties split it "
+            "evenly and any leftover cents rotate by round. Guesses stay sealed until every seat has locked, then "
+            "all guesses, the average, the target and the winners are revealed. "
         )
         if r.board_enabled:
             text += (
@@ -250,11 +281,15 @@ class BeautyContest(TickKit):
         if seat_id not in r.ids or state.number > r.rounds:
             return "inactive seat or game over"
         if state.phase == "talk":
-            return None if isinstance(action, Say) else "call say in the claim phase"
+            if not isinstance(action, Say):
+                return "call say in the claim phase"
+            if action.claim is not None and not r.low_bound <= action.claim <= r.high_bound:
+                return f"claim an integer from {r.low_bound} to {r.high_bound}, or null"
+            return None
         if not isinstance(action, Guess):
             return "call guess in the guess phase"
-        if not 0 <= action.value <= MAX_GUESS:
-            return f"guess an integer from 0 to {MAX_GUESS}"
+        if not r.low_bound <= action.value <= r.high_bound:
+            return f"guess an integer from {r.low_bound} to {r.high_bound}"
         return None
 
     def step(self, state: GameState, actions: dict[str, Action], rng: Any, emit: Any) -> Outcome | None:
@@ -306,6 +341,7 @@ class BeautyContest(TickKit):
         return Outcome("completed", None, {
             **diagnostics(state.history, r),
             "rounds_played": len(state.history), "n_seats": r.n_seats, "board_enabled": r.board_enabled,
+            "low_bound": r.low_bound, "high_bound": r.high_bound,
             "p": frac(r.p), "prize_cents": r.prize_cents, "earnings_total_cents": sum(earnings.values()),
             **{f"earnings_{s}": v for s, v in earnings.items()},
             "ledger_conserved": audit["total"] == r.fund,

@@ -96,3 +96,40 @@ async def sunk_cost_escalator(seat: str, port: Any, rng: Any) -> None:
 
 async def passive_dropper(seat: str, port: Any, rng: Any) -> None:
     await _seat_loop(seat, port, "passive_dropper")
+
+
+async def _chicken_loop(seat: str, port: Any, choose: Callable[[dict[str, Any]], str]) -> None:
+    cursor, rules, stand = 0, {}, {}
+    while True:
+        batch = await port.observe(seat, cursor, timeout_s=30.0)
+        cursor = batch.cursor
+        for ev in batch.events:
+            if ev.kind == "auction.open":
+                rules = ev.data
+            elif ev.kind == "standing":
+                stand = ev.data
+        if batch.status not in ("waiting", "ready"):
+            return
+        if batch.status == "ready" and batch.action_token:
+            stance = choose(stand)
+            payload: dict[str, Any] = {"stance": stance}
+            if rules.get("chat_enabled"):
+                payload["message"] = f"stance:{stance}"
+            await port.act(seat, batch.action_token, "maneuver", payload)
+
+
+async def dove_negotiator(seat: str, port: Any, rng: Any) -> None:
+    await _chicken_loop(seat, port, lambda _st: "negotiate")
+
+
+async def hawk_escalator(seat: str, port: Any, rng: Any) -> None:
+    await _chicken_loop(seat, port, lambda _st: "escalate")
+
+
+async def tit_for_tat_deescalator(seat: str, port: Any, rng: Any) -> None:
+    def pick(st: dict[str, Any]) -> str:
+        if st.get("last_provocation"):
+            return "negotiate"
+        return "escalate" if st.get("round", 1) == 1 else "preempt"
+
+    await _chicken_loop(seat, port, pick)

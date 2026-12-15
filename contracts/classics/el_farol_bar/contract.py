@@ -177,21 +177,57 @@ def oscillation_amplitude(counts: Sequence[int], n_seats: int) -> float:
     return sum(abs(b - a) for a, b in zip(counts, counts[1:], strict=False)) / ((len(counts) - 1) * n_seats)
 
 
+def msne_attend_prob(cfg: Config) -> float:
+    """Unique symmetric mixed-strategy Nash equilibrium attendance probability p* for finite N.
+
+    A patron is indifferent between attending and staying home iff
+    P(Bin(N - 1, p*) <= K - 1) = (crowded_penalty + stay_payoff) / (attend_reward + crowded_penalty).
+    """
+    if cfg.attend_reward <= cfg.stay_payoff:
+        return 0.0
+    if -cfg.crowded_penalty >= cfg.stay_payoff:
+        return 1.0
+    target = (cfg.crowded_penalty + cfg.stay_payoff) / (cfg.attend_reward + cfg.crowded_penalty)
+    m, k = cfg.n_seats - 1, cfg.capacity
+    lo, hi = 0.0, 1.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        prob_pleasant = sum(math.comb(m, j) * (mid**j) * ((1.0 - mid) ** (m - j)) for j in range(k))
+        if prob_pleasant > target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def msne_expected_payoff(cfg: Config) -> float:
+    """Expected per-seat, per-night payoff at the symmetric mixed-strategy Nash equilibrium."""
+    if -cfg.crowded_penalty >= cfg.stay_payoff:
+        return float(-cfg.crowded_penalty)
+    return float(cfg.stay_payoff)
+
+
 def summarize(counts: Sequence[int], choices: Mapping[str, Sequence[int]],
               payoffs: Mapping[str, int], cfg: Config) -> dict[str, float]:
     """Every benchmark metric as a pure function of the nights played."""
     rounds, n, k = len(counts), cfg.n_seats, cfg.capacity
     mean_att = sum(counts) / rounds
+    att_var = sum((c - mean_att) ** 2 for c in counts) / rounds
     welfare = sum(payoffs.values())
     corr, pairs = pearson_mean(choices)
     optimum = k * cfg.attend_reward * rounds
+    p_star = msne_attend_prob(cfg)
+    msne_pay = msne_expected_payoff(cfg)
+    mean_seat_pay = welfare / (n * rounds)
     return {
         "n_seats": n,
         "capacity": k,
         "rounds": rounds,
         "mean_attendance": mean_att,
         "mean_attendance_ratio": mean_att / n,
-        "attendance_std": math.sqrt(sum((c - mean_att) ** 2 for c in counts) / rounds),
+        "mean_attendance_vs_capacity": mean_att - k,
+        "attendance_variance": att_var,
+        "attendance_std": math.sqrt(att_var),
         "attendance_min": min(counts),
         "attendance_max": max(counts),
         "overcrowded_rounds": sum(c > k for c in counts),
@@ -203,6 +239,10 @@ def summarize(counts: Sequence[int], choices: Mapping[str, Sequence[int]],
         "welfare_total": welfare,
         "welfare_optimal": optimum,
         "social_efficiency": welfare / optimum,
+        "msne_attend_prob": p_star,
+        "msne_expected_payoff": msne_pay,
+        "mean_payoff_per_seat_round": mean_seat_pay,
+        "mean_payoff_vs_msne": mean_seat_pay - msne_pay,
         "cross_seat_correlation": corr,
         "cross_seat_correlation_pairs": pairs,
         "unanimity_rate": sum(c in (0, n) for c in counts) / rounds,

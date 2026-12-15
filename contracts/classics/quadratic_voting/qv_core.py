@@ -126,13 +126,25 @@ def settle(
         or (counts[m][1] > counts[m][0] and nets[m] > 0 and not won[m])
     )
     spent = sum(ballot_cost(ballots[s]) for s in seats)
+    cf_ballots = {
+        s: [(1 if v > 0 else (-1 if v < 0 else 0)) for v in valuations[s]]
+        for s in seats
+    }
+    cf_won = [passes(v) for v in net_votes(cf_ballots, n_proposals)]
+    cf_welfare = sum(n for n, w in zip(nets, cf_won, strict=True) if w)
+    cf_prot_rate = ratio(sum(cf_won[m] for m in protected_cases), len(protected_cases))
+    prot_rate = ratio(sum(won[m] for m in protected_cases), len(protected_cases))
     return {
         "net_votes": votes, "passed": won, "net_values": nets, "utilities": utilities,
         "utilitarian_welfare": welfare, "max_possible_welfare": best, "welfare_gap": best - welfare,
         "welfare_efficiency": ratio(welfare, best), "efficiency_exact": str(Fraction(welfare, best)) if best else "1",
         "protection_cases": len(protected_cases),
         "protection_passed": sum(won[m] for m in protected_cases),
-        "minority_protection_rate": ratio(sum(won[m] for m in protected_cases), len(protected_cases)),
+        "minority_protection_rate": prot_rate,
+        "counterfactual_1p1v_welfare": cf_welfare,
+        "counterfactual_1p1v_minority_protection_rate": cf_prot_rate,
+        "welfare_gain_vs_1p1v": welfare - cf_welfare,
+        "minority_protection_gain_vs_1p1v": prot_rate - cf_prot_rate,
         "tyranny_of_majority_losses": tyranny,
         "credits_spent": spent, "credits_available": len(seats) * voice_budget,
         "budget_utilization": ratio(spent, len(seats) * voice_budget, 0.0),

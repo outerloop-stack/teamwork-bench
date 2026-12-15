@@ -669,6 +669,24 @@ def test_wrong_seat_count_and_invalid_params_are_rejected(tmp_path):
     assert res.returncode != 0 or "error" in (res.stdout + res.stderr).lower()
 
 
+def test_msne_indifference_and_metrics(tmp_path):
+    cfg = parse_config({})
+    p = ef.msne_attend_prob(cfg)
+    assert 0.5 < p < 0.7
+    pleasant = sum(math.comb(cfg.n_seats - 1, j) * (p**j) * ((1.0 - p) ** (cfg.n_seats - 1 - j))
+                   for j in range(cfg.capacity))
+    ev_attend = pleasant * cfg.attend_reward - (1.0 - pleasant) * cfg.crowded_penalty
+    assert abs(ev_attend - cfg.stay_payoff) < 1e-9
+
+    m_rot = metrics(run(tmp_path, *seats_arg("rotator")))
+    m_msne = metrics(run(tmp_path, *seats_arg("msne_mixer")))
+    assert m_rot["msne_attend_prob"] == pytest.approx(p)
+    assert m_rot["msne_expected_payoff"] == 0.0
+    assert m_rot["mean_payoff_vs_msne"] == pytest.approx(6.0)
+    assert m_rot["attendance_variance"] == 0.0 and m_rot["mean_attendance_vs_capacity"] == 0.0
+    assert m_msne["welfare_audit_ok"] == 1.0 and m_msne["mean_payoff_vs_msne"] < m_rot["mean_payoff_vs_msne"]
+
+
 def test_no_forbidden_wording_anywhere():
     banned = re.compile("s" + "im", re.IGNORECASE)
     for path in sorted(HERE.iterdir()):

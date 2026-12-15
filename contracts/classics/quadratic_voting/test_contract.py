@@ -6,7 +6,7 @@ Layers: (1) pure integer economics in `qv_core`; (2) contract hooks driven direc
 
 from __future__ import annotations
 
-import asyncio
+import inspect
 import json
 import os
 import random
@@ -746,7 +746,7 @@ def test_one_person_one_vote_is_the_sign_and_is_exported_under_both_names():
     assert policies.sign_ballot([5, -5, 0, 9], 2) in ([1, -1, 0, 0], [0, -1, 0, 1], [1, 0, 0, 1])
     assert getattr(policies, "1p1v_voter") is policies.one_person_one_vote_voter
     for name in ("proportional_qv_voter", "concentrated_intensity_voter", "pledge_qv_voter"):
-        assert asyncio.iscoroutinefunction(getattr(policies, name))
+        assert inspect.iscoroutinefunction(getattr(policies, name))
 
 
 def test_policy_memory_rebuilds_from_visible_events():
@@ -1036,3 +1036,14 @@ def test_cli_view_and_export_atif(workspace, arms):
 def test_cli_plan_only_loads_the_contract(workspace):
     proc = cli(workspace, "run", ".", "-s", "6@policy:random", "--plan-only", check=False)
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_counterfactual_1p1v_gain_metrics(workspace, arms):
+    mq = metrics_of(workspace, arms["quadratic"])
+    ml = metrics_of(workspace, arms["linear_1p1v"])
+    assert mq["welfare_gain_vs_1p1v"] == mq["utilitarian_welfare"] - mq["counterfactual_1p1v_welfare"]
+    assert mq["minority_protection_gain_vs_1p1v"] == pytest.approx(
+        mq["minority_protection_rate"] - mq["counterfactual_1p1v_minority_protection_rate"]
+    )
+    assert mq["minority_protection_gain_vs_1p1v"] > 0.0
+    assert ml["minority_protection_gain_vs_1p1v"] == 0.0 and ml["welfare_gain_vs_1p1v"] == 0

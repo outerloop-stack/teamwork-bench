@@ -18,12 +18,14 @@ between rounds, so a `--stop-at` / `--from` resume behaves exactly like an unint
 * ``rotator``          -- a designed convention: seat i goes on night r iff ``(i + r) mod n < K``.
   Perfect coordination; the efficiency ceiling.
 * ``bernoulli``        -- goes with probability ``K / n`` (hashed per seat and night).
+* ``msne_mixer``       -- goes with the exact finite-N mixed-strategy Nash equilibrium probability p*.
 * ``always_attend`` / ``stay_home`` -- fixed baselines.
 
 With the board enabled every policy also posts an honest one-word note ("in" / "out").
 """
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Callable
 from typing import Any
@@ -43,12 +45,22 @@ def _rng(*key: Any) -> random.Random:
 
 async def _seat_loop(seat: str, port: Any, decide: Decision) -> None:
     cursor = 0
-    mem: Mem = {"history": [], "capacity": 1, "n": 1, "round": 1, "board_enabled": False}
+    mem: Mem = {
+        "history": [], "capacity": 1, "n": 1, "round": 1, "board_enabled": False,
+        "attend_reward": 10, "crowded_penalty": 10, "stay_payoff": 0,
+    }
     while True:
         batch = await port.observe(seat, cursor, timeout_s=30.0)
         cursor = batch.cursor
         for ev in batch.events:
-            if ev.kind == "round.open":  # carries everything needed, also right after `--from`
+            if ev.kind == "contract.open":
+                d = ev.data
+                mem.update(
+                    attend_reward=d["attend_reward"],
+                    crowded_penalty=d["crowded_penalty"],
+                    stay_payoff=d["stay_payoff"],
+                )
+            elif ev.kind == "round.open":  # carries everything needed, also right after `--from`
                 d = ev.data
                 mem.update(history=list(d["history"]), capacity=d["capacity"], n=d["n_seats"],
                            round=d["round"], board_enabled=d["board_enabled"])
@@ -111,6 +123,29 @@ def _bernoulli(seat: str, m: Mem) -> bool:
     return _rng("bernoulli", seat, m["round"]).random() < m["capacity"] / m["n"]
 
 
+def _msne_prob(m: Mem) -> float:
+    r, p, s = m["attend_reward"], m["crowded_penalty"], m["stay_payoff"]
+    if r <= s:
+        return 0.0
+    if -p >= s:
+        return 1.0
+    target = (p + s) / (r + p)
+    others, k = m["n"] - 1, m["capacity"]
+    lo, hi = 0.0, 1.0
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        pleasant = sum(math.comb(others, j) * (mid**j) * ((1.0 - mid) ** (others - j)) for j in range(k))
+        if pleasant > target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _msne_mixer(seat: str, m: Mem) -> bool:
+    return _rng("msne", seat, m["round"]).random() < _msne_prob(m)
+
+
 async def herder(seat: str, port: Any, rng: Any) -> None:
     await _seat_loop(seat, port, _herder)
 
@@ -129,6 +164,10 @@ async def rotator(seat: str, port: Any, rng: Any) -> None:
 
 async def bernoulli(seat: str, port: Any, rng: Any) -> None:
     await _seat_loop(seat, port, _bernoulli)
+
+
+async def msne_mixer(seat: str, port: Any, rng: Any) -> None:
+    await _seat_loop(seat, port, _msne_mixer)
 
 
 async def always_attend(seat: str, port: Any, rng: Any) -> None:

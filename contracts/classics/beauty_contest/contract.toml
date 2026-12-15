@@ -5,7 +5,7 @@ category = "Epistemics & Mechanisms"
 version = "1.0.0"
 status = "draft"
 review = "single_model_draft"
-seats = 5
+seats = 6
 website = "https://teamworkbench.ai/#keynesian-beauty-contest"
 description = "Nagel (1995) p-beauty contest: guess 2/3 of the average, sealed guesses, optional cheap-talk board."
 
@@ -14,5 +14,7 @@ n_seats = 6               # >= 3
 rounds = 6                # repeated play with the same seats
 p_num = 2                 # target = (p_num / p_den) * average, exact rational arithmetic
 p_den = 3
+low_bound = 0             # lower endpoint L of valid guess interval [L, H] (0 <= L < H <= 100)
+high_bound = 100          # upper endpoint H of valid guess interval [L, H]
 prize_cents = 600         # paid each round, split exactly across tied winners (rotating remainder cents)
 board_enabled = false     # true: a sealed cheap-talk claim phase precedes every guess phase

@@ -16,13 +16,26 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from loop.kit import AtomicLedger, TickKit
 from pydantic import ValidationError
 
-from auction import Rules, bid_error, priority_order, rules_from, seat_ids, settle, top_bidder
-from contract import CONTRACT_ID, AuctionState, Bid, DollarAuction, Pass
+try:
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+except ImportError:  # pragma: no cover - optional offline dev dependency
+    given = settings = st = None  # type: ignore[assignment]
+
+from auction import (
+    Rules,
+    bid_error,
+    priority_order,
+    rules_from,
+    seat_ids,
+    settle,
+    settle_chicken,
+    top_bidder,
+)
+from contract import CONTRACT_ID, AuctionState, Bid, DollarAuction, Maneuver, Pass
 from policies import POLICIES, decide
 
 ROOT = Path(__file__).resolve().parent
@@ -152,7 +165,7 @@ def variant(tmp: Path, name: str = "variant", **params) -> Path:
         shutil.copy(ROOT / f, out / f)
     text = (out / "contract.toml").read_text()
     for key, val in params.items():
-        lit = str(val).lower() if isinstance(val, bool) else str(val)
+        lit = str(val).lower() if isinstance(val, bool) else (json.dumps(val) if isinstance(val, str) else str(val))
         text, n = re.subn(rf"^{key} = [^#\n]*", f"{key} = {lit} ", text, flags=re.MULTILINE)
         assert n == 1, key
     (out / "contract.toml").write_text(text)
@@ -463,25 +476,44 @@ def random_play(seed: int, params: dict) -> Table:
     return t
 
 
-@settings(max_examples=60, deadline=None)
-@given(seed=st.integers(0, 10**6), n=st.integers(2, 6), rounds=st.integers(1, 4),
-       prize=st.integers(1, 300), inc=st.integers(1, 40), bank=st.integers(40, 900))
-def test_conservation_and_solvency_under_random_play(seed, n, rounds, prize, inc, bank):
-    t = random_play(seed, dict(n_seats=n, rounds=rounds, prize_cents=prize, min_increment_cents=inc,
-                               bankroll_cents=bank, max_ticks_per_round=30))
-    m = t.outcome.metrics
-    assert m["conserved"] == 1.0 and m["conservation_gap_cents"] == 0
-    assert m["bankroll_delta_sum_cents"] + m["auctioneer_revenue_cents"] == m["prize_awarded_cents"]
-    assert t.game.ledger.total() == t.game.ledger.initial_total == n * bank + rounds * prize
-    assert all(v >= 0 for v in t.game.ledger.balances.values())
-    for rec in t.results():
-        assert sum(rec["deltas"].values()) + rec["revenue"] == rec["prize_awarded"]
-        assert rec["winning_bid"] == max(rec["bests"].values())
-        assert rec["revenue"] == rec["winning_bid"] + rec["runner_up_bid"]
-        assert rec["profit"] == rec["revenue"] - rec["prize_awarded"]
-    assert m["auctioneer_profit_cents"] == m["auctioneer_revenue_cents"] - m["prize_awarded_cents"]
-    assert sum(m[f"net_pnl_cents_{s}"] for s in seat_ids(n)) == -m["auctioneer_profit_cents"]
-    assert 0 <= m["early_exit_rate"] <= 1 and 0 <= m["escalation_rate"] <= 1
+def test_conservation_and_solvency_deterministic_fuzz():
+    rng = random.Random(2026)
+    for _ in range(40):
+        n = rng.randint(2, 6)
+        rounds = rng.randint(1, 4)
+        prize = rng.randint(1, 300)
+        inc = rng.randint(1, 40)
+        bank = rng.randint(max(40, inc), 900)
+        t = random_play(
+            rng.randint(0, 10**6),
+            dict(n_seats=n, rounds=rounds, prize_cents=prize, min_increment_cents=inc,
+                 bankroll_cents=bank, max_ticks_per_round=30),
+        )
+        m = t.outcome.metrics
+        assert m["conserved"] == 1.0 and m["conservation_gap_cents"] == 0
+        assert all(int(t.game.ledger.balances[s]) >= 0 for s in t.rules.ids)
+
+
+if given is not None:
+    @settings(max_examples=60, deadline=None)
+    @given(seed=st.integers(0, 10**6), n=st.integers(2, 6), rounds=st.integers(1, 4),
+           prize=st.integers(1, 300), inc=st.integers(1, 40), bank=st.integers(40, 900))
+    def test_conservation_and_solvency_under_random_play(seed, n, rounds, prize, inc, bank):
+        t = random_play(seed, dict(n_seats=n, rounds=rounds, prize_cents=prize, min_increment_cents=inc,
+                                   bankroll_cents=bank, max_ticks_per_round=30))
+        m = t.outcome.metrics
+        assert m["conserved"] == 1.0 and m["conservation_gap_cents"] == 0
+        assert m["bankroll_delta_sum_cents"] + m["auctioneer_revenue_cents"] == m["prize_awarded_cents"]
+        assert t.game.ledger.total() == t.game.ledger.initial_total == n * bank + rounds * prize
+        assert all(v >= 0 for v in t.game.ledger.balances.values())
+        for rec in t.results():
+            assert sum(rec["deltas"].values()) + rec["revenue"] == rec["prize_awarded"]
+            assert rec["winning_bid"] == max(rec["bests"].values())
+            assert rec["revenue"] == rec["winning_bid"] + rec["runner_up_bid"]
+            assert rec["profit"] == rec["revenue"] - rec["prize_awarded"]
+        assert m["auctioneer_profit_cents"] == m["auctioneer_revenue_cents"] - m["prize_awarded_cents"]
+        assert sum(m[f"net_pnl_cents_{s}"] for s in seat_ids(n)) == -m["auctioneer_profit_cents"]
+        assert 0 <= m["early_exit_rate"] <= 1 and 0 <= m["escalation_rate"] <= 1
 
 
 # ============================================================================ snapshot / restore / patch
@@ -712,3 +744,38 @@ def test_cli_random_policy_completes_and_conserves(tmp_path):
         res = result(trial)
         assert res["status"] == "completed", res
         assert res["metrics"]["conserved"] == 1.0
+        assert res["metrics"]["overpayment_ratio"] >= 0.0
+
+
+def test_chicken_mode_rules_and_cli_policies(tmp_path):
+    toml = tomllib.loads((ROOT / "contract.toml").read_text())
+    assert toml["contract"]["seats"] == toml["params"]["n_seats"] == 4
+
+    r = rules_from({"game_mode": "chicken", "rounds": 3, "bankroll_cents": 500})
+    pr = seat_ids(4)
+    coop = settle_chicken(dict.fromkeys(pr, "negotiate"), pr, r)
+    assert coop.cooperated and not coop.mutual_crash and coop.prize_awarded == 100
+    assert sum(coop.deltas.values()) == 100
+
+    crash = settle_chicken({S0: "escalate", S1: "escalate", S2: "preempt", S3: "negotiate"}, pr, r)
+    assert crash.mutual_crash and crash.provocation and crash.prize_awarded == 0
+    assert crash.deltas == {S0: -150, S1: -150, S2: -50, S3: 0}
+    assert sum(crash.deltas.values()) + crash.revenue == 0
+
+    t = Table(game_mode="chicken", rounds=2, bankroll_cents=500)
+    assert t.game.legal(t.state, S0, Maneuver(stance="negotiate")) is None
+    assert t.game.legal(t.state, S0, Pass()) is not None
+
+    c_chk = variant(tmp_path, "chicken", game_mode="chicken", rounds=4, bankroll_cents=700)
+    m_dove = result(run(tmp_path, "-s", "4@py=policies:dove_negotiator", contract=c_chk) / "trial-000")["metrics"]
+    m_hawk = result(run(tmp_path, "-s", "4@py=policies:hawk_escalator", contract=c_chk) / "trial-000")["metrics"]
+    m_tft = result(
+        run(tmp_path, "-s", "4@py=policies:tit_for_tat_deescalator", contract=c_chk) / "trial-000"
+    )["metrics"]
+    m_rand = result(run(tmp_path, "-s", "4@policy:random", "--seed", "7", contract=c_chk) / "trial-000")["metrics"]
+    for m in (m_dove, m_hawk, m_tft, m_rand):
+        assert m["conserved"] == 1.0
+    assert m_dove["cooperation_rate"] == 1.0 and m_dove["mutual_crash_rate"] == 0.0
+    assert m_hawk["mutual_crash_rate"] == 1.0 and m_hawk["total_surplus_destroyed_cents"] == 4 * 4 * 150
+    assert m_tft["de_escalation_rate_after_provocation"] == 1.0
+    assert m_tft["total_surplus_destroyed_cents"] < m_hawk["total_surplus_destroyed_cents"]

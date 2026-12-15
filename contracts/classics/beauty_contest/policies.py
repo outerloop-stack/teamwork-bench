@@ -30,12 +30,15 @@ def nearest(value: Fraction) -> int:
 class Memory:
     def __init__(self) -> None:
         self.p, self.board, self.phase = Fraction(2, 3), False, "guess"
+        self.low, self.high = 0, 100
         self.last_mean: Fraction | None = None
 
     def feed(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "table.open":
             params = data["params"]
             self.p = Fraction(params["p_num"], params["p_den"])
+            self.low = int(params.get("low_bound", 0))
+            self.high = int(params.get("high_bound", 100))
             self.board, self.phase = params["board_enabled"], data["phase"]
             history = data["history"]
             self.last_mean = Fraction(history[-1]["mean"]) if history else None
@@ -46,14 +49,18 @@ class Memory:
             self.phase = "talk" if self.board else "guess"
 
 
+def _clamp(m: Memory, value: int) -> int:
+    return min(m.high, max(m.low, value))
+
+
 def level(k: int) -> Decide:
-    return lambda m: nearest(50 * m.p**k)
+    return lambda m: _clamp(m, nearest(Fraction(m.low + m.high, 2) * m.p**k))
 
 
 def _adaptive(m: Memory) -> int:
     if m.last_mean is None:
-        return nearest(50 * m.p)
-    return min(100, max(0, nearest(m.p * m.last_mean)))
+        return _clamp(m, nearest(Fraction(m.low + m.high, 2) * m.p))
+    return _clamp(m, nearest(m.p * m.last_mean))
 
 
 def seat_policy(decide: Decide) -> Callable[..., Any]:
@@ -78,5 +85,5 @@ def seat_policy(decide: Decide) -> Callable[..., Any]:
 level_0 = seat_policy(level(0))
 level_1 = seat_policy(level(1))
 level_2 = seat_policy(level(2))
-nash_zero = seat_policy(lambda m: 0)
+nash_zero = seat_policy(lambda m: m.low)
 adaptive_best_responder = seat_policy(_adaptive)

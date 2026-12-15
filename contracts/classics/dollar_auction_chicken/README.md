@@ -8,7 +8,7 @@
 - **Website:** https://teamworkbench.ai/#dollar-auction-chicken
 - **Tag:** Escalation & Brinkmanship
 
-> **Implementation Status:** Unreviewed single-model draft covering Shubik's all-pay Dollar Auction (`4` seats, Hypothesis conservation property). Multiplayer Chicken arm from the website spec still needs to be added.
+> **Implementation Status:** Unreviewed single-model draft covering both Shubik's all-pay Dollar Auction (`game_mode = "dollar_auction"`, `4` seats, exact conservation) and iterated Multiplayer Chicken (`game_mode = "chicken"`, mutual-crash & post-provocation de-escalation metrics). Needs colleague review.
 
 ## Summary
 
@@ -38,7 +38,7 @@ Shubik's Dollar Auction (1971) and Maynard Smith & Price's Hawk–Dove / Chicken
 ## Quickstart
 
 ```bash
-loop run contracts/classics/dollar_auction_chicken -s 3@policy:random --seed 42
+loop run contracts/classics/dollar_auction_chicken -s 4@policy:random --seed 42
 loop inspect latest --lens public
 loop view latest
 ```

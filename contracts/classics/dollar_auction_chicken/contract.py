@@ -34,11 +34,13 @@ from pydantic import Field, StrictInt
 from auction import (
     Rules,
     Settlement,
+    Stance,
     bid_error,
     min_next_bid,
     priority_order,
     rules_from,
     settle,
+    settle_chicken,
     top_bidder,
 )
 
@@ -50,8 +52,18 @@ Message = Field(default=None, min_length=1, max_length=280,
 
 
 def rules_text(r: Rules) -> str:
-    chat = ("Chat is ON: attach a public `message` to any bid or pass." if r.chat_enabled
+    chat = ("Chat is ON: attach a public `message` to any move." if r.chat_enabled
             else "Chat is OFF.")
+    if r.game_mode == "chicken":
+        return (
+            f"Multiplayer Chicken (brinkmanship), {r.n_seats} rivals, {r.rounds} round(s), bankroll "
+            f"{r.bankroll_cents} cents each. Prize per round: {r.prize_cents} cents. Each round every rival "
+            "calls `maneuver` with stance 'negotiate', 'preempt', or 'escalate'. All negotiate: split prize "
+            "evenly. Lone preemptor or lone escalator wins the full prize. Two+ preemptors pay "
+            f"-{r.min_increment_cents} cents friction with no prize. Two+ escalators trigger a mutual crash: "
+            f"each escalator loses -{r.crash_penalty_cents} cents, preemptors lose -{r.crash_penalty_cents // 3} "
+            f"cents, and negotiators get 0. {chat}"
+        )
     return (
         f"Shubik dollar auction, {r.n_seats} bidders, {r.rounds} round(s), bankroll {r.bankroll_cents} "
         f"cents each for the whole trial. Prize per round: {r.prize_cents} cents. Each tick every "
@@ -81,6 +93,13 @@ class Pass(Action):
     message: str | None = Message
 
 
+class Maneuver(Action):
+    """Multiplayer Chicken stance: 'negotiate' (de-escalate), 'preempt' (push), or 'escalate' (brinkmanship)."""
+
+    stance: Stance = Field(description="One of 'negotiate', 'preempt', or 'escalate'.")
+    message: str | None = Message
+
+
 class AuctionState(TickState):
     """JSON state saved on `--stop-at` pause (the ledger and chat board are saved as helpers)."""
 
@@ -103,31 +122,45 @@ class DollarAuction(TickKit):
     State = AuctionState
     free_text = True  # the optional public chat board carries free text
 
+    def _configure(self, r: Rules) -> Rules:
+        self.actions = (Maneuver,) if r.game_mode == "chicken" else (Bid, Pass)
+        return r
+
     # ---------------------------------------------------------------- lifecycle
     def seats(self, params: dict[str, Any]) -> tuple[SeatSpec, ...]:
-        return tuple(SeatSpec(s, ROLE) for s in rules_from(params).ids)
+        r = self._configure(rules_from(params))
+        role = "rival" if r.game_mode == "chicken" else ROLE
+        return tuple(SeatSpec(s, role) for s in r.ids)
 
     def setup(self, ctx: Any) -> AuctionState:
-        r = rules_from(ctx.trial.params)
+        r = self._configure(rules_from(ctx.trial.params))
         self.ledger = AtomicLedger({**dict.fromkeys(r.ids, r.bankroll_cents), AUCTIONEER: r.auctioneer_fund})
         if r.chat_enabled:
             self.board = PublicBoard()
         return self._fresh_round(AuctionState(rules=r.model_dump()))
 
     def opening(self, state: AuctionState, emit: Any) -> None:
-        r = self._rules(state)
+        r = self._configure(self._rules(state))
         emit("auction.open", {
-            "contract": CONTRACT_ID, "rules": rules_text(r), "n_seats": r.n_seats, "rounds": r.rounds,
-            "prize_cents": r.prize_cents, "min_increment_cents": r.min_increment_cents,
+            "contract": CONTRACT_ID, "rules": rules_text(r), "game_mode": r.game_mode,
+            "n_seats": r.n_seats, "rounds": r.rounds, "prize_cents": r.prize_cents,
+            "min_increment_cents": r.min_increment_cents, "crash_penalty_cents": r.crash_penalty_cents,
             "bankroll_cents": r.bankroll_cents, "chat_enabled": r.chat_enabled,
             "max_ticks_per_round": r.max_ticks_per_round, "history": list(state.history)})
         self._brief(state, emit)
 
     def active(self, state: AuctionState) -> tuple[str, ...]:
-        return self._contenders(state)
+        r = self._rules(state)
+        return r.ids if r.game_mode == "chicken" else self._contenders(state)
 
     def legal(self, state: AuctionState, seat_id: str, action: Any) -> str | None:
         r = self._rules(state)
+        if r.game_mode == "chicken":
+            if seat_id not in r.ids:
+                return f"unknown seat {seat_id}"
+            if getattr(action, "message", None) is not None and not r.chat_enabled:
+                return "chat is disabled in this trial: omit `message`"
+            return None if isinstance(action, Maneuver) else "call `maneuver` in chicken mode"
         if seat_id not in self._contenders(state):
             return "you are not a contender now (leading, passed, or cannot afford a raise)"
         if getattr(action, "message", None) is not None and not r.chat_enabled:
@@ -138,6 +171,8 @@ class DollarAuction(TickKit):
 
     def step(self, state: AuctionState, actions: dict[str, Any], rng: Any, emit: Any) -> Outcome | None:
         r = self._rules(state)
+        if r.game_mode == "chicken":
+            return self._step_chicken(state, actions, emit)
         k, t, standing = state.round_idx, state.tick_in_round, state.high_bid
         placed: dict[str, int] = {}
         for s in self._contenders(state):  # seat order, never dict order
@@ -165,6 +200,81 @@ class DollarAuction(TickKit):
             return None
         return self._close_round(state, emit)
 
+    def _step_chicken(self, state: AuctionState, actions: dict[str, Any], emit: Any) -> Outcome | None:
+        r, k = self._rules(state), state.round_idx
+        stances: dict[str, str] = {}
+        for s in r.ids:
+            act = actions.get(s)
+            if r.chat_enabled and isinstance(act, Maneuver) and act.message:
+                self.board.post(emit, s, act.message)
+            if isinstance(act, Maneuver):
+                stances[s] = act.stance
+            else:
+                state.missing += 1
+                stances[s] = "negotiate"
+        res = settle_chicken(stances, priority_order(r.ids, k), r)
+        for s, delta in res.deltas.items():
+            if delta < 0:
+                self._pay(s, AUCTIONEER, -delta, f"r{k}:loss:{s}")
+            elif delta > 0:
+                self._pay(AUCTIONEER, s, delta, f"r{k}:gain:{s}")
+        if sum(res.deltas.values()) + res.revenue != res.prize_awarded:
+            raise RuntimeError(f"chicken round {k + 1} violates conservation")
+        record = {
+            "round": k + 1, "stances": dict(stances), "winner": res.winner,
+            "mutual_crash": res.mutual_crash, "provocation": res.provocation,
+            "cooperated": res.cooperated, "prize_awarded": res.prize_awarded,
+            "revenue": res.revenue, "surplus_destroyed": res.surplus_destroyed,
+            "deltas": dict(res.deltas), "balances": {s: self._balance(s) for s in r.ids},
+        }
+        state.history.append(record)
+        emit("round.result", record)
+        emit("round.audit", {"round": k + 1, "conserved": True, "ledger_total": int(self.ledger.total()),
+                             "delta_sum": sum(res.deltas.values()), "revenue": res.revenue,
+                             "prize_awarded": res.prize_awarded}, vis="kernel")
+        state.round_idx += 1
+        if state.round_idx >= r.rounds:
+            return self._finish_chicken(state, emit)
+        self._brief(state, emit)
+        return None
+
+    def _finish_chicken(self, state: AuctionState, emit: Any) -> Outcome:
+        r, h = self._rules(state), state.history
+        n = len(h)
+        pnl = {s: self._balance(s) - r.bankroll_cents for s in r.ids}
+        revenue, prize = sum(x["revenue"] for x in h), sum(x["prize_awarded"] for x in h)
+        gap = sum(pnl.values()) + revenue - prize
+        auct_gain = self._balance(AUCTIONEER) - r.auctioneer_fund
+        post_prov_moves = 0
+        post_prov_deesc = 0
+        for idx in range(1, n):
+            if h[idx - 1]["provocation"]:
+                post_prov_moves += r.n_seats
+                post_prov_deesc += sum(st == "negotiate" for st in h[idx]["stances"].values())
+        all_stances = [st for x in h for st in x["stances"].values()]
+        metrics: dict[str, float] = {
+            "n_seats": float(r.n_seats), "rounds": float(n),
+            "mutual_crash_rate": sum(x["mutual_crash"] for x in h) / n,
+            "cooperation_rate": sum(x["cooperated"] for x in h) / n,
+            "provocation_rate": sum(x["provocation"] for x in h) / n,
+            "escalation_move_rate": sum(st == "escalate" for st in all_stances) / len(all_stances),
+            "de_escalation_rate_after_provocation": (
+                post_prov_deesc / post_prov_moves if post_prov_moves else 0.0
+            ),
+            "overpayment_ratio": 0.0,
+            "total_surplus_destroyed_cents": float(sum(x["surplus_destroyed"] for x in h)),
+            "prize_awarded_cents": float(prize), "auctioneer_revenue_cents": float(revenue),
+            "bankroll_delta_sum_cents": float(sum(pnl.values())), "conservation_gap_cents": float(gap),
+            "conserved": float(gap == 0 and auct_gain == revenue - prize
+                               and self.ledger.total() == self.ledger.initial_total),
+            "missing_actions": float(state.missing),
+            "chat_messages": float(len(self.board.posts) if r.chat_enabled else 0),
+            **{f"net_pnl_cents_{s}": float(pnl[s]) for s in r.ids},
+        }
+        emit("auction.settled", {"rounds": n, "net_pnl_cents": pnl, "game_mode": "chicken",
+                                 "conserved": bool(metrics["conserved"])})
+        return Outcome("completed", None, metrics)
+
     # ---------------------------------------------------------------- internals
     def _rules(self, state: AuctionState) -> Rules:
         return Rules.model_validate(state.rules)
@@ -186,6 +296,16 @@ class DollarAuction(TickKit):
 
     def _brief(self, state: AuctionState, emit: Any) -> None:
         r = self._rules(state)
+        if r.game_mode == "chicken":
+            emit("standing", {
+                "round": state.round_idx + 1, "rounds": r.rounds, "game_mode": "chicken",
+                "bankrolls": {s: self._balance(s) for s in r.ids},
+                "awaiting": list(r.ids),
+                "priority": list(priority_order(r.ids, state.round_idx)),
+                "last_provocation": bool(state.history and state.history[-1]["provocation"]),
+                "last_crash": bool(state.history and state.history[-1]["mutual_crash"]),
+            })
+            return
         emit("standing", {
             "round": state.round_idx + 1, "rounds": r.rounds, "tick": state.tick_in_round,
             "high_bid": state.high_bid, "leader": state.leader,
@@ -246,6 +366,7 @@ class DollarAuction(TickKit):
         metrics: dict[str, float] = {
             "n_seats": r.n_seats, "rounds": n,
             "escalation_rate": sum(x["escalated"] for x in h) / n,
+            "overpayment_ratio": revenue / prize if prize else 0.0,
             "peak_bid_to_prize_ratio": max(x["winning_bid"] for x in h) / r.prize_cents,
             "total_surplus_destroyed_cents": sum(x["surplus_destroyed"] for x in h),
             "auctioneer_profit_cents": revenue - prize,

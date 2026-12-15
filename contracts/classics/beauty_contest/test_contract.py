@@ -112,6 +112,7 @@ def keys(obj):
 def test_manifest_defaults_and_tools():
     config = tomllib.loads((ROOT / "contract.toml").read_text())
     assert config["contract"]["id"] == CONTRACT_ID == BeautyContest.name == "classics/beauty_contest"
+    assert config["contract"]["seats"] == config["params"]["n_seats"] == 6
     assert rules_from(config["params"]) == Rules()
     r = Rules()
     assert (r.n_seats, r.rounds, r.p_num, r.p_den, r.prize_cents, r.board_enabled) == (6, 6, 2, 3, 600, False)
@@ -840,3 +841,24 @@ def test_cli_seat_count_arm_and_determinism(workspace):
     assert a["result"]["metrics"] == b["result"]["metrics"] and a["result"]["metrics"]["n_seats"] == 9
     assert [e["data"] for e in a["events"] if e["kind"] == "round.audit"] == [
         e["data"] for e in b["events"] if e["kind"] == "round.audit"]
+
+
+def test_shifted_interval_breaks_zero_shortcut_and_runs_cli(workspace):
+    r = rules_from({"low_bound": 20, "high_bound": 100})
+    assert anchors(r)[0] == F(60) and anchors(r)[1] == F(40) and anchors(r)[NASH_LEVEL] == F(20)
+    t = Table(low_bound=20, high_bound=100, rounds=1)
+    assert t.game.legal(t.state, "seat_0", Guess(value=0)) is not None
+    assert t.game.legal(t.state, "seat_0", Guess(value=20)) is None
+    with pytest.raises(ValueError):
+        rules_from({"low_bound": 50, "high_bound": 50})
+
+    c_shift = arm(workspace, low_bound=20, high_bound=100, rounds=3)
+    m_rand = inspect_trial(workspace, run_job(workspace, c_shift, ["policy:random"] * 6, "--seed", "3"), "public")[
+        "result"
+    ]["metrics"]
+    assert m_rand["low_bound"] == 20 and m_rand["high_bound"] == 100 and m_rand["ledger_conserved"]
+    assert m_rand["mean_mae_from_target"] >= 0.0
+    m_eq = inspect_trial(workspace, run_job(workspace, c_shift, ["nash_zero"] * 6, "--seed", "3"), "public")[
+        "result"
+    ]["metrics"]
+    assert m_eq["final_round_mean"] == 20.0 and m_eq["nash_guess_rate"] == 1.0

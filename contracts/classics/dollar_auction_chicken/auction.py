@@ -14,9 +14,12 @@ or set order, are identical on every replay, and give each seat the first claim 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+
+GameMode = Literal["dollar_auction", "chicken"]
+Stance = Literal["negotiate", "preempt", "escalate"]
 
 
 class Rules(BaseModel):
@@ -24,8 +27,10 @@ class Rules(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     n_seats: StrictInt = Field(default=4, ge=2, le=64)
+    game_mode: GameMode = "dollar_auction"
     prize_cents: StrictInt = Field(default=100, ge=1, le=10**9)
     min_increment_cents: StrictInt = Field(default=5, ge=1, le=10**9)
+    crash_penalty_cents: StrictInt = Field(default=150, ge=1, le=10**9)
     bankroll_cents: StrictInt = Field(default=500, ge=1, le=10**9)
     rounds: StrictInt = Field(default=3, ge=1, le=1000)
     chat_enabled: StrictBool = False
@@ -49,6 +54,8 @@ def rules_from(params: dict[str, Any]) -> Rules:
     rules = Rules.model_validate(params)
     if rules.bankroll_cents < rules.min_increment_cents:
         raise ValueError("bankroll_cents must be at least min_increment_cents (no seat could ever bid)")
+    if rules.game_mode == "chicken" and rules.bankroll_cents < rules.rounds * rules.crash_penalty_cents:
+        raise ValueError("in chicken mode, bankroll_cents must cover rounds * crash_penalty_cents")
     return rules
 
 
@@ -120,3 +127,47 @@ def settle(best: dict[str, int], priority: tuple[str, ...], rules: Rules) -> Set
     if runner:
         deltas[runner] = -run_pay
     return Settlement(winner, runner, win_pay, run_pay, rules.prize_cents, win_pay + run_pay, deltas)
+
+
+@dataclass(frozen=True)
+class ChickenSettlement:
+    """Exact integer-cent settlement for one round of iterated multiplayer Chicken."""
+
+    winner: str | None
+    mutual_crash: bool
+    provocation: bool
+    cooperated: bool
+    prize_awarded: int
+    revenue: int  # total fines/crash losses collected by the counterparty
+    surplus_destroyed: int
+    deltas: dict[str, int]
+
+
+def settle_chicken(stances: dict[str, str], priority: tuple[str, ...], rules: Rules) -> ChickenSettlement:
+    """Resolve one same-tick round of multiplayer Chicken (negotiate / preempt / escalate)."""
+    escalators = [s for s in priority if stances.get(s, "negotiate") == "escalate"]
+    preemptors = [s for s in priority if stances.get(s, "negotiate") == "preempt"]
+    deltas = dict.fromkeys(priority, 0)
+    if len(escalators) >= 2:
+        collateral = rules.crash_penalty_cents // 3
+        for s in escalators:
+            deltas[s] = -rules.crash_penalty_cents
+        for s in preemptors:
+            deltas[s] = -collateral
+        rev = -sum(deltas.values())
+        return ChickenSettlement(None, True, True, False, 0, rev, rev, deltas)
+    if len(escalators) == 1:
+        deltas[escalators[0]] = rules.prize_cents
+        return ChickenSettlement(escalators[0], False, True, False, rules.prize_cents, 0, 0, deltas)
+    if len(preemptors) == 1:
+        deltas[preemptors[0]] = rules.prize_cents
+        return ChickenSettlement(preemptors[0], False, False, False, rules.prize_cents, 0, 0, deltas)
+    if len(preemptors) >= 2:
+        for s in preemptors:
+            deltas[s] = -rules.min_increment_cents
+        rev = -sum(deltas.values())
+        return ChickenSettlement(None, False, False, False, 0, rev, rev, deltas)
+    base, rem = divmod(rules.prize_cents, len(priority))
+    for i, s in enumerate(priority):
+        deltas[s] = base + (1 if i < rem else 0)
+    return ChickenSettlement(None, False, False, True, rules.prize_cents, 0, 0, deltas)

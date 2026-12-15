@@ -761,8 +761,10 @@ def test_winners_curse_separates_naive_from_shading_policies(tmp_path, fmt):
     assert bne["bne_bid_mae_cents"] == 0.0 < naive["bne_bid_mae_cents"]
     assert 300 < bne["mean_bid_shading_vs_signal"] < 620 and 595 <= cons["mean_bid_shading_vs_signal"] <= 600
     assert naive["bankrupt_seats"] >= 0 and bne["bankrupt_seats"] == 0 == cons["bankrupt_seats"]
+    assert naive["bankruptcy_rate"] == pytest.approx(naive["bankrupt_seats"] / 6)
+    assert bne["bankruptcy_rate"] == 0.0 == cons["bankruptcy_rate"]
     if fmt == "first_price":
-        assert naive["bankrupt_seats"] > 0
+        assert naive["bankrupt_seats"] > 0 and naive["bankruptcy_rate"] > 0.0
 
 
 def test_conservative_first_price_winner_can_never_lose(tmp_path):

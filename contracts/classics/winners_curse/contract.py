@@ -260,6 +260,7 @@ class WinnersCurse(TickKit):
             "total_value_cents": total_value,
             "seller_revenue_ratio": seller_rev / total_value if total_value else 0.0,
             "bankrupt_seats": len(state.bankrupt),
+            "bankruptcy_rate": len(state.bankrupt) / cfg.n_seats,
             "missing_bids": sum(len(r["missing"]) for r in audit),
             "tie_rounds": sum(len(r["tied"]) > 1 for r in audit),
             "ledger_total": total,
