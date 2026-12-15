@@ -38,7 +38,7 @@ Introduced by Nobel laureate Thomas Schelling (1960) and tested experimentally b
 ## Quickstart
 
 ```bash
-loop run contracts/classics/schelling_focal -s 3@policy:random --seed 42
+loop run contracts/classics/schelling_focal -s 4@policy:random --seed 42
 loop inspect latest --lens public
 loop view latest
 ```

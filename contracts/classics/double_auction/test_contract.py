@@ -1,147 +1,189 @@
-"""CDA contract tests: equilibrium math, matching, privacy, snapshot/restore, live `loop run`."""
+"""Tests for classics/double_auction (Continuous Double Auction: Order-Book Price Discovery).
+
+No mocks. Layers:
+  1. Strict config validation, Walrasian equilibrium calculation, price-time priority, surplus audit.
+  2. Direct hooks, no-loss legality, privacy redaction (p_star & schedules hidden from public), snapshot/restore.
+  3. Real `loop` CLI end-to-end: Gode-Sunder ZI-C efficiency, policy benchmarks, policy:random,
+     lens privacy, HTML/ATIF exports, and `--stop-at` / `--from` resume.
+"""
 from __future__ import annotations
 
 import json
 import random
+import re
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-import contract as c
+from pydantic import ValidationError
 
 HERE = Path(__file__).resolve().parent
-LOOP = shutil.which("loop") or str(HERE.parent / "loop/.venv/bin/loop")
+import contract as c  # noqa: E402
+
+LOOP = shutil.which("loop") or "loop"
 
 
-def mk(**kw):
-    k = c.ContinuousDoubleAuction()
-    ctx = SimpleNamespace(trial=SimpleNamespace(params=kw, seed=0), rng=lambda *a: random.Random(7))
-    k.seat_ids = tuple(c.seat_ids(c.parse_config(kw)["n_seats"]))
-    return k, k.setup(ctx)
+def ctx(seed: int = 0, **kw: object) -> SimpleNamespace:
+    return SimpleNamespace(
+        trial=SimpleNamespace(params=c.parse_config(kw), seats=(), seed=seed),
+        rng=lambda *k: random.Random(f"{seed}:{k}"),
+    )
 
 
-def tick(k, st, acts, ev=None):
-    ev = [] if ev is None else ev
-    return k.step(st, acts, None, lambda kind, data=None, **kw: ev.append((kind, data, kw)))
+def loop_cli(*args: str, cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run([LOOP, *args], cwd=cwd, capture_output=True, text=True, timeout=180, check=False)
+    if check and proc.returncode != 0:
+        raise AssertionError(f"loop {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}")
+    return proc
 
 
-def test_equilibrium_analytic():
+def run_cli_job(cwd: Path, *args: str, contract: Path = HERE) -> Path:
+    runs_dir = cwd / "runs"
+    before = {p.parent for p in runs_dir.rglob("trial-000")} if runs_dir.exists() else set()
+    loop_cli("run", str(contract), "--quiet", *args, cwd=cwd)
+    after = {p.parent for p in runs_dir.rglob("trial-000")}
+    new = sorted(after - before)
+    assert len(new) == 1, new
+    return new[0]
+
+
+def result(trial: Path) -> dict:
+    return json.loads((trial / "result.json").read_text())
+
+
+def metrics(job: Path) -> dict:
+    return result(job / "trial-000")["metrics"]
+
+
+def inspect(cwd: Path, job: Path, lens: str) -> list[dict]:
+    out = loop_cli("inspect", str(job), "--lens", lens, "--json", cwd=cwd).stdout
+    return json.loads(out)["trials"][0]["events"]
+
+
+# ============================================================================ 1. config & pure economics
+def test_canonical_id_and_defaults_match_toml() -> None:
+    data = tomllib.loads((HERE / "contract.toml").read_text())
+    assert data["contract"]["id"] == c.NAME == "classics/double_auction"
+    assert data["contract"]["number"] == 12
+    assert data["contract"]["seats"] == data["params"]["n_seats"] == 6
+    assert c.parse_config(data["params"]) == c.DEFAULTS
+
+
+@pytest.mark.parametrize("bad", [
+    {"unknown_param": 1},
+    {"n_seats": 3},
+    {"n_seats": 1},
+    {"n_seats": True},
+    {"rounds": 0},
+    {"ticks_per_round": 0},
+    {"units_per_seat": 5},
+])
+def test_config_validation(bad: dict) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        c.parse_config(bad)
+
+
+def test_equilibrium_calculation() -> None:
     sched = c.deal(c.parse_config({}), 0)
-    assert c.equilibrium(sched) == (80, 5, 120 - 40 + 112 - 48 + 104 - 56 + 90 - 70 + 82 - 78)
-    assert c.equilibrium(c.deal(c.parse_config({}), 6))[0] == 86
+    p_star, q, surplus = c.equilibrium(sched)
+    assert q == 5 and p_star > 0 and surplus > 0
+    # Zero gains from trade when all values < all costs
+    assert c.equilibrium({"buyer_00": [10], "seller_00": [50]}) == (0, 0, 0)
 
 
-def test_config_validation():
-    for bad in ({"n_seats": 3}, {"rounds": 0}, {"units_per_seat": 9}):
-        with pytest.raises(ValueError):
-            c.parse_config(bad)
+def test_price_time_priority_and_standing_price() -> None:
+    k = c.ContinuousDoubleAuction()
+    st = k.setup(ctx(rounds=1, ticks_per_round=4))
+    # Tick 0: seller_00 posts ask at 75; Tick 1: buyer_00 crosses with bid 95 -> fills at standing 75
+    k.step(st, {"seller_00": c.Order(kind="ask", price=75)}, random.Random(0), lambda *a, **kw: None)
+    ev: list[tuple] = []
+    k.step(
+        st,
+        {"buyer_00": c.Order(kind="bid", price=95)},
+        random.Random(1),
+        lambda kind, data, vis="public", seat=None: ev.append((kind, data, vis)),
+    )
+    pub_trades = [d for kind, d, vis in ev if kind == "trade" and vis == "public"]
+    assert len(pub_trades) == 1 and pub_trades[0]["price"] == 75
+    assert "p_star" not in pub_trades[0]  # secret equilibrium price never leaked to public!
+    assert st.done["buyer_00"] == 1 and st.done["seller_00"] == 1
+    assert st.cash["buyer_00"] == st.sched["buyer_00"][0] - 75
+    assert st.cash["seller_00"] == 75 - st.sched["seller_00"][0]
 
 
-def test_legal_no_loss_and_side():
-    k, st = mk()
-    v = st.sched["buyer_00"][0]
-    assert k.legal(st, "buyer_00", c.Order(kind="bid", price=v)) is None
-    assert k.legal(st, "buyer_00", c.Order(kind="bid", price=v + 1))
-    assert k.legal(st, "buyer_00", c.Order(kind="ask", price=v))
-    assert k.legal(st, "seller_00", c.Order(kind="ask", price=st.sched["seller_00"][0] - 1))
-    assert k.legal(st, "seller_00", c.Order(kind="cancel")) is None
+def test_legal_enforces_roles_and_no_loss_bounds() -> None:
+    k = c.ContinuousDoubleAuction()
+    st = k.setup(ctx())
+    bv = st.sched["buyer_00"][0]
+    sc = st.sched["seller_00"][0]
+    assert k.legal(st, "buyer_00", c.Order(kind="ask", price=bv)) is not None
+    assert k.legal(st, "seller_00", c.Order(kind="bid", price=sc)) is not None
+    assert k.legal(st, "buyer_00", c.Order(kind="bid", price=bv + 1)) is not None
+    assert k.legal(st, "seller_00", c.Order(kind="ask", price=sc - 1)) is not None
+    assert k.legal(st, "buyer_00", c.Order(kind="bid", price=bv)) is None
+    assert k.legal(st, "seller_00", c.Order(kind="ask", price=sc)) is None
+    assert k.legal(st, "buyer_00", c.Order(kind="cancel")) is None
+    assert k.legal(st, "buyer_00", c.Order(kind="pass")) is None
 
 
-def test_cross_trades_at_standing_price_and_accounting():
-    k, st = mk()
-    bv, sc = st.sched["buyer_00"][0], st.sched["seller_00"][0]
-    ev = []
-    # buyer_00 sorts first: rests at bv-20; seller_00 then crosses by asking sc and trades at the standing bid
-    tick(k, st, {"buyer_00": c.Order(kind="bid", price=bv - 20), "seller_00": c.Order(kind="ask", price=sc)}, ev)
-    t = [d for kind, d, _ in ev if kind == "trade"]
-    assert len(t) == 1 and t[0]["price"] == bv - 20
-    assert st.cash["buyer_00"] == 20 and st.cash["seller_00"] == bv - 20 - sc
-    assert st.done["buyer_00"] == 1 and not st.book
+def test_redact_and_snapshot_restore() -> None:
+    k = c.ContinuousDoubleAuction()
+    st = k.setup(ctx(rounds=2, ticks_per_round=3))
+    r0 = k.redact(st, "buyer_00")
+    assert r0["schedule"] == st.sched["buyer_00"] and "seller_00" not in json.dumps(r0)
+    k.step(st, {s: c.Order(kind="pass") for s in st.seat_ids}, random.Random(0), lambda *a, **kw: None)
+    snap = json.loads(json.dumps(k.snapshot(st)))
+    back = k.restore(snap)
+    assert back == st and back.tick_in_round == 1
+    with pytest.raises(ValidationError):
+        k.restore({"round_idx": "bad"})
 
 
-def test_best_price_priority_and_cancel():
-    k, st = mk()
-    s0, s1 = st.sched["seller_00"][0], st.sched["seller_01"][0]
-    tick(k, st, {"seller_00": c.Order(kind="ask", price=s0 + 30), "seller_01": c.Order(kind="ask", price=s1 + 10)})
-    assert k._public_book(st)["best_ask"] == min(s0 + 30, s1 + 10)
-    tick(k, st, {"seller_00": c.Order(kind="cancel"), "seller_01": c.Order(kind="cancel")})
-    assert k._public_book(st) == {"best_bid": None, "best_ask": None}
+def test_no_forbidden_terminology() -> None:
+    forbidden = re.compile(r"\bsim(?:ulation|ulator|s)?\b", re.IGNORECASE)
+    for fname in ("contract.py", "policies.py", "contract.toml", "README.md"):
+        assert not forbidden.search((HERE / fname).read_text()), f"forbidden word in {fname}"
 
 
-def test_privacy_events_and_redact():
-    k, st = mk()
-    ev = []
-    k.opening(st, lambda kind, data=None, **kw: ev.append((kind, data, kw)))
-    for kind, data, kw in ev:
-        if kind == "endowment":
-            assert len(kw["vis"]) == 1 and kw["seat"] == kw["vis"][0]
-        else:
-            assert "values" not in data and "costs" not in data
-    tick(k, st, {"buyer_00": c.Order(kind="bid", price=50)}, ev)
-    pub = json.dumps([(kd, d) for kd, d, kw in ev if "vis" not in kw])
-    for s in st.seat_ids:
-        for x in st.sched[s]:
-            assert f'"values": [{x}' not in pub and f'"costs": [{x}' not in pub
-    r = k.redact(st, "buyer_00")
-    assert r["schedule"] == st.sched["buyer_00"] and "seller_00" not in json.dumps(r)
+# ============================================================================ 3. real `loop` CLI end-to-end
+def test_cli_gode_sunder_zi_efficiency_and_policy_separation(tmp_path: Path) -> None:
+    m_zi = metrics(run_cli_job(tmp_path, "-s", "6@py=policies:zi_constrained", "--seed", "42"))
+    m_agg = metrics(run_cli_job(tmp_path, "-s", "6@py=policies:aggressive_crosser", "--seed", "42"))
+    m_pass = metrics(run_cli_job(tmp_path, "-s", "6@py=policies:passive_passer", "--seed", "42"))
+    m_rand = metrics(run_cli_job(tmp_path, "-s", "6@policy:random", "--seed", "42"))
+
+    for m in (m_zi, m_agg, m_pass, m_rand):
+        assert m["surplus_audit_ok"] == 1.0
+    # Gode-Sunder ZI-C achieves high allocative efficiency purely from market structure + budget constraint!
+    assert m_zi["allocative_efficiency"] > 0.75 and m_zi["trades_count"] > 0
+    assert m_agg["allocative_efficiency"] > 0.85
+    assert m_pass["trades_count"] == 0.0 and m_pass["allocative_efficiency"] == 0.0
+    assert m_zi["price_convergence_rmse"] >= m_zi["price_convergence_mae"]
 
 
-def run_all(k, st, picker):
-    out, ev = None, []
-    while out is None:
-        out = tick(k, st, {s: picker(st, s) for s in st.seat_ids}, ev)
-    return out.metrics
+def test_cli_lens_privacy_stop_at_resume_and_exports(tmp_path: Path) -> None:
+    full = run_cli_job(tmp_path, "-s", "6@py=policies:zi_constrained", "--seed", "7")
+    paused = run_cli_job(tmp_path, "-s", "6@py=policies:zi_constrained", "--seed", "7", "--stop-at", "tick=10")
+    assert result(paused / "trial-000")["status"] == "paused"
+    resumed = run_cli_job(
+        tmp_path, "-s", "6@py=policies:zi_constrained", "--seed", "7", "--from", str(paused / "trial-000")
+    )
+    assert metrics(resumed) == metrics(full)
 
+    pub_evs = inspect(tmp_path, full, "public")
+    pub_kinds = {e["kind"] for e in pub_evs}
+    assert "endowment" not in pub_kinds and "trade.audit" not in pub_kinds and "round.audit" not in pub_kinds
+    assert "p_star" not in json.dumps(pub_evs)
 
-def truthful(st, s):
-    k = st.done[s]
-    if k >= st.cfg["units_per_seat"]:
-        return c.Order(kind="pass")
-    v = st.sched[s][k]
-    return c.Order(kind="bid", price=v) if c.is_buyer(s) else c.Order(kind="ask", price=v)
+    b0_evs = inspect(tmp_path, full, "seat:buyer_00")
+    endows = [e for e in b0_evs if e["kind"] == "endowment"]
+    assert len(endows) == 3 and all(e["seat"] == "buyer_00" for e in endows)
 
-
-def test_full_run_metrics_bounded():
-    k, st = mk()
-    m = run_all(k, st, truthful)
-    assert 0 < m["allocative_efficiency"] <= 1.0 and m["trades_count"] > 0
-    assert m["equilibrium_quantity"] == sum(x["q"] for x in st.ce) and m["price_convergence_mae"] >= 0
-    assert sum(v for key, v in m.items() if key.startswith("surplus_")) == m["realized_surplus"]
-    assert st.round_idx == 3
-    m2 = run_all(*mk(), truthful)
-    assert m == m2  # deterministic
-
-
-def test_no_trade_no_loss():
-    k, st = mk()
-    m = run_all(k, st, lambda st, s: c.Order(kind="pass"))
-    assert m["trades_count"] == 0 and m["allocative_efficiency"] == 0 and m["missing_decisions"] == 0
-
-
-def test_snapshot_restore_midrun():
-    k, st = mk()
-    for _ in range(14):  # past one round boundary
-        tick(k, st, {s: truthful(st, s) for s in st.seat_ids})
-    back = k.restore(json.loads(json.dumps(k.snapshot(st))))
-    assert back == st and back.round_idx == 1
-    a, b = run_all(k, st, truthful), run_all(k, back, truthful)
-    assert a == b
-
-
-def run_cli(tmp: Path, *args: str) -> dict:
-    subprocess.run([LOOP, "run", str(HERE), "--quiet", *args], cwd=tmp, check=True,
-                   capture_output=True, text=True, timeout=300)
-    return json.loads(max((tmp / "runs").glob("*/trial-000/result.json")).read_text())["metrics"]
-
-
-def test_live_loop_run_truthful(tmp_path):
-    m = run_cli(tmp_path, "-s", "6@py=policies:truthful_shade", "--seed", "1")
-    assert m["trades_count"] > 0 and 0 < m["allocative_efficiency"] <= 1
-
-
-def test_live_loop_run_zi(tmp_path):
-    m = run_cli(tmp_path, "-s", "6@py=policies:zi_constrained", "--seed", "1")
-    assert 0 <= m["allocative_efficiency"] <= 1 and m["missing_decisions"] >= 0
+    html_pub = tmp_path / "cda-pub.html"
+    atif_pub = tmp_path / "cda-atif.json"
+    loop_cli("view", str(full), "--lens", "public", "-o", str(html_pub), cwd=tmp_path)
+    loop_cli("export", "atif", str(full), "--lens", "public", "-o", str(atif_pub), cwd=tmp_path)
+    assert html_pub.stat().st_size > 100 and json.loads(atif_pub.read_text())

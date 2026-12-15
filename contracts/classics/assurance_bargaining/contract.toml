@@ -10,7 +10,11 @@ website = "https://teamworkbench.ai/#baron-ferejohn-assurance"
 description = "Agents with uneven resources negotiate coalitions to fund threshold projects from scratch with zero pre-set laws—using a bare escrow/conditional-sign toolkit to route around a holdout spoiler."
 
 [params]
-n_seats = 5          # odd, >= 3; strict majority = n_seats // 2 + 1
-pie_cents = 1000
-discount_bps = 8500  # pie multiplier per rejected round, in basis points
+n_seats = 5                         # odd, 3..9; strict majority = n_seats // 2 + 1
+pie_cents = 1000                    # joint coalition project surplus in integer cents
+discount_bps = 8500                 # pie multiplier per rejected round, in basis points
 max_rounds = 8
+assurance_enabled = true            # enables Tabarrok DAC escrow refund bonus & sign-if-K-sign quorum
+max_refund_bonus_cents = 50         # max per-signer refund bonus posted by proposer on failure
+spoiler_outside_option_cents = 260  # disagreement outside option for holdout spoiler (last seat; 0 = symmetric)
+pledge_phase = true                 # non-binding verbal pledge tick between propose and binding vote

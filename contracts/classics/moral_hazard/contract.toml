@@ -17,3 +17,4 @@ target_output = 240                # breaking contract: Y >= target earns the bo
 noise_bound = 20                   # output noise is uniform integer in [-noise_bound, +noise_bound]
 bonus = 20                         # cents per seat when target hit (breaking only)
 penalty = 20                       # cents per seat confiscated when target missed (breaking only)
+shortcut_enabled = false           # true: allows hidden variance-gaming shortcut (half cost, -10 EV tail risk)

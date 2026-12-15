@@ -16,7 +16,7 @@ Four agents run linked supply-chain tiers (Factory → Distributor → Wholesale
 
 ## Setup & Loop
 
-Each tier pays holding and backlog penalties with 2-turn order/shipping lags and sees only local inventory unless demand sharing is toggled. Run over 30–40 simulated weeks.
+Each tier pays holding and backlog penalties with 2-turn order/shipping lags and sees only local inventory unless demand sharing is toggled. Run over 24–40 weekly ticks.
 
 ## Target Metrics
 

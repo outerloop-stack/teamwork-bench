@@ -3,6 +3,7 @@
 * ``truthful_equal_cutter`` — cuts into pieces of equal own value; ranks pieces by true own value.
 * ``greedy_biased_cutter``  — cuts so the first n-1 pieces are each worth only 1/(2n) of own value (hoping the
   last, leftover piece is big); ranks truthfully.
+* ``naive_equal_length_cutter`` — ignores private valuations and cuts into equal physical lengths.
 * ``strategic_chooser``     — as chooser ranks by own value, breaking ties toward longer pieces; as cutter plays
   equal-value cuts (guarantees >= 1/n whatever choosers do).
 """
@@ -65,6 +66,14 @@ async def truthful_equal_cutter(seat: str, port: Any, rng: Any) -> None:
 
 async def greedy_biased_cutter(seat: str, port: Any, rng: Any) -> None:
     await _loop(seat, port, _move(lambda m: quantile_cuts(m, 1, 2 * m["seats"])))
+
+
+async def naive_equal_length_cutter(seat: str, port: Any, rng: Any) -> None:
+    await _loop(
+        seat,
+        port,
+        _move(lambda m: [m["length"] * i // m["seats"] for i in range(1, m["seats"])]),
+    )
 
 
 async def strategic_chooser(seat: str, port: Any, rng: Any) -> None:

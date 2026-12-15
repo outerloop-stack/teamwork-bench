@@ -127,7 +127,7 @@
     "institution": "Harvard",
     "year": 1960,
     "agents_seats": "3–8 agents",
-    "default_seats": 3,
+    "default_seats": 4,
     "status": "draft",
     "review": "single_model_draft",
     "path": "contracts/classics/schelling_focal",

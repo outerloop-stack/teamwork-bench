@@ -10,8 +10,10 @@ website = "https://teamworkbench.ai/#braess-paradox-routing"
 description = "Agents route traffic or compute jobs across a shared diamond network; mid-game, a tempting zero-latency shortcut opens—and greedy routing through it makes every single agent slower."
 
 [params]
-seats = 8              # commuters, 2..24
-rounds = 10            # repeated commutes, one simultaneous tick each
-shortcut_open = true   # true adds ZIGZAG (S->A->B->T)
-shortcut_cost = 0      # integer ms cost of the A->B shortcut edge
-board_enabled = false  # true: public board shows each round's loads and latencies
+seats = 8                        # commuters, 2..40
+rounds = 10                      # repeated commutes, one simultaneous tick each
+shortcut_open = true             # true enables ZIGZAG (S->A->B->T) from open_round onward
+open_round = 1                   # 1-indexed round when bridge opens (set > 1 for two-phase trials)
+shortcut_cost = 0                # integer ms cost of the A->B shortcut edge
+remediation_vote_enabled = false # true: majority vote while bridge is open demolishes it
+board_enabled = false            # true: public board publishes round loads/delays and cheap talk

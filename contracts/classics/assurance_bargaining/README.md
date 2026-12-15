@@ -8,7 +8,7 @@
 - **Website:** https://teamworkbench.ai/#baron-ferejohn-assurance
 - **Tag:** Coalition Contracting
 
-> **Implementation Status:** Unreviewed single-model draft covering Baron-Ferejohn legislative bargaining (`5` seats). Dominant Assurance Contract / escrow DSL arm from the website spec still needs to be added.
+> **Implementation Status:** Unreviewed single-model draft covering Baron–Ferejohn legislative bargaining (`5` seats) with Tabarrok Dominant Assurance escrow (`refund_bonus_cents`, sign-if-K-sign `quorum`), cheap-talk verbal pledge tracking (`pledge_phase`), holdout spoiler outside option, and exact Shapley benchmark metrics. Needs colleague review.
 
 ## Summary
 

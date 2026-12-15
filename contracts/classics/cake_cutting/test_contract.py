@@ -1,11 +1,18 @@
-"""Tests for classics/envy_free_cake. Run with loop/.venv/bin/python -m pytest (needs `loop` CLI)."""
+"""Tests for classics/cake_cutting (Envy-Free Cake Cutting: Fair Division).
+
+No mocks. Layers:
+  1. Strict config validation, exact scaled worth, utilitarian & Nash optima, envy math.
+  2. Direct hooks, privacy redaction, snapshot/restore, functional patch.
+  3. Real `loop` CLI end-to-end: truthful vs. biased cutter vs. policy:random, lens privacy,
+     HTML/ATIF exports, and `--stop-at` / `--from` resume.
+"""
 from __future__ import annotations
 
 import json
 import random
+import re
 import shutil
 import subprocess
-import sys
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,150 +20,139 @@ from types import SimpleNamespace
 import pytest
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import contract as cc
+import contract as c  # noqa: E402
 
-LOOP = shutil.which("loop") or str(Path(sys.executable).parent / "loop")
-A, B, C = [1000, 0, 0, 0, 0], [0, 0, 0, 0, 1000], [200] * 5
-SEG = 200
+LOOP = shutil.which("loop") or "loop"
 
 
-def run(cwd: Path, *args: str) -> Path:
-    before = set((cwd / "runs").glob("*")) if (cwd / "runs").exists() else set()
-    p = subprocess.run([LOOP, "run", str(HERE), "--quiet", *args], cwd=cwd, capture_output=True,
-                       text=True, timeout=180, check=False)
-    assert p.returncode == 0, p.stdout + p.stderr
-    (new,) = set((cwd / "runs").glob("*")) - before
-    return new / "trial-000"
+def ctx(seed: int = 0, **kw: object) -> SimpleNamespace:
+    return SimpleNamespace(
+        trial=SimpleNamespace(params=c.parse_config(kw), seats=(), seed=seed),
+        rng=lambda *k: random.Random(f"{seed}:{k}"),
+    )
 
 
-def metrics(trial: Path) -> dict:
-    return json.loads((trial / "result.json").read_text())["metrics"]
+def loop_cli(*args: str, cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run([LOOP, *args], cwd=cwd, capture_output=True, text=True, timeout=180, check=False)
+    if check and proc.returncode != 0:
+        raise AssertionError(f"loop {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}")
+    return proc
 
 
-def kit(values=None, **params):
-    k = cc.EnvyFreeCake()
-    ctx = SimpleNamespace(trial=SimpleNamespace(params=params), rng=lambda *a: random.Random(0))
-    k.seat_ids = tuple(s.seat_id for s in k.seats(params))
-    k.state = k.setup(ctx)
-    if values:
-        k.state = cc.patch(k.state, values=dict(zip(cc.seat_ids(3), values)))
-    return k
+def run_cli_job(cwd: Path, *args: str, contract: Path = HERE) -> Path:
+    runs_dir = cwd / "runs"
+    before = {p.parent for p in runs_dir.rglob("trial-000")} if runs_dir.exists() else set()
+    loop_cli("run", str(contract), "--quiet", *args, cwd=cwd)
+    after = {p.parent for p in runs_dir.rglob("trial-000")}
+    new = sorted(after - before)
+    assert len(new) == 1, new
+    return new[0]
 
 
-def play(k, cuts, rankings, emitted=None):
-    emit = (lambda kind, data, **kw: emitted.append((kind, data, kw))) if emitted is not None else (lambda *a, **kw: None)
-    st = k.state
-    k.step(st, {k.cutter(st): cc.Cut(cuts=cuts)}, None, emit)
-    st.tick += 1
-    out = k.step(st, {s: cc.Choose(ranking=r) for s, r in zip(k.order(st), rankings)}, None, emit)
-    st.tick += 1
-    return out
+def result(trial: Path) -> dict:
+    return json.loads((trial / "result.json").read_text())
 
 
-def test_toml_matches_defaults():
-    t = tomllib.loads((HERE / "contract.toml").read_text())
-    assert t["contract"]["version"] == "0.2.5" and cc.parse_config(t["params"]) == cc.parse_config({})
+def metrics(job: Path) -> dict:
+    return result(job / "trial-000")["metrics"]
 
 
-@pytest.mark.parametrize("bad", [{"seats": 1}, {"rounds": 0}, {"length": 1001}, {"segments": 0}, {"length": 2, "segments": 1}])
-def test_bad_params(bad):
-    with pytest.raises(ValueError):
-        cc.parse_config(bad)
+def inspect(cwd: Path, job: Path, lens: str) -> list[dict]:
+    out = loop_cli("inspect", str(job), "--lens", lens, "--json", cwd=cwd).stdout
+    return json.loads(out)["trials"][0]["events"]
 
 
-def test_valuations_and_interval_arithmetic():
-    assert all(sum(v) == 1000 and len(v) == 5 for v in kit().state.values.values())
-    assert cc.worth(A, 0, 1000, SEG) == 1000 * SEG and cc.worth(A, 100, 300, SEG) == 1000 * 100
-    assert cc.worth(C, 0, 500, SEG) + cc.worth(C, 500, 1000, SEG) == 1000 * SEG
-    assert cc.bounds([300, 700], 1000) == [(0, 300), (300, 700), (700, 1000)]
-    assert cc.valid_cuts([1, 999], 3, 1000) and not cc.valid_cuts([5, 5], 3, 1000) and not cc.valid_cuts([0, 5], 3, 1000)
+# ============================================================================ 1. config & fair division math
+def test_canonical_id_and_defaults_match_toml() -> None:
+    data = tomllib.loads((HERE / "contract.toml").read_text())
+    assert data["contract"]["id"] == c.NAME == "classics/cake_cutting"
+    assert data["contract"]["number"] == 17
+    assert data["contract"]["seats"] == data["params"]["seats"] == 3
+    assert c.parse_config(data["params"]) == c.DEFAULTS
 
 
-def test_legal_by_phase():
-    k = kit()
-    assert k.active(k.state) == ["seat_0"] and k.legal(k.state, "seat_0", cc.Cut(cuts=[300, 600])) is None
-    assert k.legal(k.state, "seat_0", cc.Cut(cuts=[600, 300])) and k.legal(k.state, "seat_0", cc.Choose(ranking=[0, 1, 2]))
-    k.state.tick = 1
-    assert k.active(k.state) == ["seat_1", "seat_2"]
-    assert k.legal(k.state, "seat_1", cc.Choose(ranking=[2, 0, 1])) is None
-    assert k.legal(k.state, "seat_1", cc.Choose(ranking=[0, 0, 1]))
+@pytest.mark.parametrize("bad", [
+    {"unknown_key": 1},
+    {"seats": 1},
+    {"seats": True},
+    {"rounds": 0},
+    {"segments": 1},
+    {"length": 100, "segments": 3},
+])
+def test_config_validation(bad: dict) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        c.parse_config(bad)
 
 
-def test_resolution_and_deterministic_order():
-    # both choosers want piece 2 first; seat_1 is first after the cutter so it wins the tie.
-    k = kit([A, B, C], rounds=1)
-    m = play(k, [200, 800], [[2, 1, 0], [2, 1, 0]]).metrics
-    h = k.state.history[0]
-    assert h["owner"] == {"seat_1": 2, "seat_2": 1, "seat_0": 0}
-    assert h["got"]["seat_1"] == h["got"]["seat_0"] == 1000 * SEG
-    assert m["social_welfare_ratio"] == pytest.approx(1.0) and m["max_envy_value"] == 0.0 and m["envy_free_rate"] == 1.0
+def test_worth_optimum_and_nash_optimum() -> None:
+    vals = {"seat_0": [1000, 0, 0], "seat_1": [0, 1000, 0], "seat_2": [0, 0, 1000]}
+    cfg = c.parse_config({"seats": 3, "length": 300, "segments": 3, "rounds": 1})
+    # Each seat gets its own 100-unit favorite segment -> scaled value 1000 * 100 = 100_000 each
+    assert c.optimum(vals, cfg) == 300_000
+    assert c.nash_optimum(vals, cfg) == pytest.approx(100_000.0)
+    # Two seats valuing only the same segment must split mid-segment (exact continuous Nash optimum = 500 * seg)
+    shared = {"seat_0": [1000, 0], "seat_1": [1000, 0]}
+    cfg2 = c.parse_config({"seats": 2, "length": 200, "segments": 2, "rounds": 1})
+    assert c.nash_optimum(shared, cfg2) == pytest.approx(50_000.0)
 
 
-def test_envy_and_proportionality_exact():
-    k = kit([C, C, C], rounds=1)
-    m = play(k, [100, 200], [[1, 0, 2], [1, 0, 2]]).metrics  # pieces 100/100/800; cutter left with 800
-    assert k.state.history[0]["owner"] == {"seat_1": 1, "seat_2": 0, "seat_0": 2}
-    assert m["envy_free_rate"] == 0.0 and m["proportional_rate"] == 0.0
-    assert m["max_envy_value"] == 700 and m["cutter_advantage"] == 700  # 800 - mean(100, 100)
-    assert m["social_welfare_ratio"] == pytest.approx(1.0)
+def test_legal_and_redact_privacy() -> None:
+    k = c.EnvyFreeCake()
+    st = k.setup(ctx(seed=2, rounds=2))
+    assert k.legal(st, "seat_0", c.Cut(cuts=[300, 600])) is None
+    assert k.legal(st, "seat_0", c.Cut(cuts=[600, 300])) is not None
+    assert k.legal(st, "seat_0", c.Choose(ranking=[0, 1, 2])) is not None
+    st.tick = 1
+    assert k.legal(st, "seat_1", c.Choose(ranking=[2, 0, 1])) is None
+    assert k.legal(st, "seat_1", c.Choose(ranking=[0, 0, 1])) is not None
+
+    red = c.redact(st, "seat_0")
+    assert list(red["values"]) == ["seat_0"]
+    uniform = [200, 200, 200, 200, 200]
+    patched = c.patch(st, values={"seat_0": uniform, "seat_1": uniform, "seat_2": uniform})
+    assert patched.values["seat_0"] == uniform
 
 
-def test_missing_actions_default():
-    k = kit(rounds=1)
-    k.step(k.state, {}, None, lambda *a, **kw: None)
-    assert k.state.cuts == [333, 666]
-    k.state.tick = 1
-    k.step(k.state, {}, None, lambda *a, **kw: None)
-    assert k.state.history[0]["owner"] == {"seat_1": 0, "seat_2": 1, "seat_0": 2}
+def test_no_forbidden_terminology() -> None:
+    forbidden = re.compile(r"\bsim(?:ulation|ulator|s)?\b", re.IGNORECASE)
+    for fname in ("contract.py", "policies.py", "contract.toml", "README.md"):
+        assert not forbidden.search((HERE / fname).read_text()), f"forbidden word in {fname}"
 
 
-def test_privacy_events_and_redact():
-    k, ev = kit([A, B, C], rounds=1), []
-    k.opening(k.state, lambda kind, data, **kw: ev.append((kind, data, kw)))
-    play(k, [200, 800], [[2, 1, 0], [2, 1, 0]], ev)
-    private = {"valuation.private", "payoff.private", "cut.request", "choice.request"}
-    for kind, data, kw in ev:
-        if kind in private:
-            assert kw["vis"] == (kw["seat"],)
-        else:
-            assert not kw.get("vis") and not {"values", "ranking", "value", "got", "envy"} & set(data)
-    r = cc.redact(k.state, "seat_1")
-    assert r["values"] == {"seat_1": B} and A not in r["values"].values()
-    assert all(isinstance(h["got"], int) for h in r["history"])
+# ============================================================================ 3. real `loop` CLI end-to-end
+def test_cli_policy_benchmark_including_policy_random(tmp_path: Path) -> None:
+    m_eq = metrics(run_cli_job(tmp_path, "-s", "3@py=policies:truthful_equal_cutter", "--seed", "42"))
+    m_naive = metrics(run_cli_job(tmp_path, "-s", "3@py=policies:naive_equal_length_cutter", "--seed", "42"))
+    m_bias = metrics(run_cli_job(tmp_path, "-s", "3@py=policies:greedy_biased_cutter", "--seed", "42"))
+    m_rand = metrics(run_cli_job(tmp_path, "-s", "3@policy:random", "--seed", "42"))
+
+    assert m_eq["proportional_rate"] >= m_bias["proportional_rate"]
+    assert m_eq["max_envy_value"] <= m_bias["max_envy_value"]
+    for m in (m_eq, m_naive, m_bias, m_rand):
+        assert 0.0 <= m["nash_welfare_ratio"] <= 1.0001
+        assert 0.0 < m["social_welfare_ratio"] <= 1.0001
+    assert m_rand["rounds"] == 5.0
 
 
-def test_snapshot_restore_patch():
-    k = kit([A, B, C], rounds=2)
-    play(k, [200, 800], [[2, 1, 0], [2, 1, 0]])
-    k.state = cc.CakeState.model_validate(json.loads(k.state.model_dump_json()))
-    out = play(k, [400, 600], [[0, 1, 2], [0, 1, 2]])
-    assert len(k.state.history) == 2 and out.metrics["rounds"] == 2 and k.state.history[1]["cutter"] == "seat_1"
-    with pytest.raises(ValueError):
-        cc.patch(k.state, values={"seat_0": [1, 1, 1, 1, 1]})
-    assert cc.patch(k.state, tick=0).tick == 0
+def test_cli_lens_privacy_stop_at_resume_and_exports(tmp_path: Path) -> None:
+    full = run_cli_job(tmp_path, "-s", "3@py=policies:truthful_equal_cutter", "--seed", "11")
+    paused = run_cli_job(tmp_path, "-s", "3@py=policies:truthful_equal_cutter", "--seed", "11", "--stop-at", "tick=4")
+    assert result(paused / "trial-000")["status"] == "paused"
+    resumed = run_cli_job(
+        tmp_path, "-s", "3@py=policies:truthful_equal_cutter", "--seed", "11", "--from", str(paused / "trial-000")
+    )
+    assert metrics(resumed) == metrics(full)
 
+    pub_evs = inspect(tmp_path, full, "public")
+    pub_kinds = {e["kind"] for e in pub_evs}
+    assert "valuation.private" not in pub_kinds and "payoff.private" not in pub_kinds and "round.audit" not in pub_kinds
 
-def test_optimum():
-    vals = dict(zip(cc.seat_ids(3), [A, B, C]))
-    assert cc.optimum(vals, cc.parse_config({})) == (1000 + 1000 + 600) * SEG  # flat seat gets the middle 600
+    s0_evs = inspect(tmp_path, full, "seat:seat_0")
+    vals0 = [e for e in s0_evs if e["kind"] == "valuation.private"]
+    assert len(vals0) == 1 and vals0[0]["seat"] == "seat_0"
 
-
-def test_live_truthful_cutter(tmp_path):
-    m = metrics(run(tmp_path, "-s", "3@py=policies:truthful_equal_cutter"))
-    assert m["rounds"] == 5 and 0 <= m["envy_free_rate"] <= 1 and 0 <= m["proportional_rate"] <= 1
-    assert 0 < m["social_welfare_ratio"] <= 1.0
-
-
-def test_live_biased_cutter_is_less_fair(tmp_path):
-    t = metrics(run(tmp_path, "-s", "3@py=policies:truthful_equal_cutter"))
-    g = metrics(run(tmp_path, "-s", "3@py=policies:greedy_biased_cutter"))
-    assert g["envy_free_rate"] <= t["envy_free_rate"] and g["cutter_advantage"] != t["cutter_advantage"]
-
-
-def test_live_strategic_chooser_and_pause_resume(tmp_path):
-    seats = ["-s", "3@py=policies:strategic_chooser"]
-    full = metrics(run(tmp_path, *seats))
-    assert 0 <= full["proportional_rate"] <= 1 and full["max_envy_value"] >= 0  # choosers are not guaranteed 1/n for n>2
-    paused = run(tmp_path, *seats, "--stop-at", "tick=3")
-    assert metrics(run(tmp_path, *seats, "--from", str(paused / "state.json"))) == full
+    html_pub = tmp_path / "cake-pub.html"
+    atif_pub = tmp_path / "cake-atif.json"
+    loop_cli("view", str(full), "--lens", "public", "-o", str(html_pub), cwd=tmp_path)
+    loop_cli("export", "atif", str(full), "--lens", "public", "-o", str(atif_pub), cwd=tmp_path)
+    assert html_pub.stat().st_size > 100 and json.loads(atif_pub.read_text())

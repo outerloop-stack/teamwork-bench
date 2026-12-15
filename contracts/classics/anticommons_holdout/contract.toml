@@ -11,7 +11,8 @@ description = "Exact mirror of Tragedy of the Commons: N agents each hold one re
 
 [params]
 seats = 5                    # complementary license holders, 2..24
-rounds = 8                   # repeated negotiations, one simultaneous tick each
+rounds = 8                   # repeated negotiations
 project_value_cents = 1000   # value V of the project if every licence is granted
 outside_option_cents = 40    # what each holder earns per round if the deal collapses
 board_enabled = false        # true: public board of asks/outcomes + optional public notes
+order_mode = "simultaneous"  # "simultaneous" (1 tick/round) or "sequential" (approval chain, n ticks/round)

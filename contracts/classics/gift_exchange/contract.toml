@@ -10,7 +10,7 @@ website = "https://teamworkbench.ai/#fehr-gift-exchange"
 description = "Employer agents post wages above market clearing without legally enforceable effort clauses, and worker agents freely choose costly hidden effort—testing reciprocity under incomplete contracts."
 
 [params]
-seats = 4                  # even, >= 2: seats/2 firms + seats/2 workers
+seats = 6                  # even, 2..20: seats/2 firms + seats/2 workers
 rounds = 8
 pairing = "partner"        # "partner" (fixed match) | "stranger" (rotating match)
 wage_min = 20

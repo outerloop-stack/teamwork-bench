@@ -5,14 +5,16 @@ category = "Commons & Coordination"
 version = "0.2.5"
 status = "draft"
 review = "single_model_draft"
-seats = 3
+seats = 4
 website = "https://teamworkbench.ai/#schelling-focal-point"
 description = "Agents must pick matching meeting points, naming conventions, or resource splits with zero communication—measuring whether different model families share implicit defaults."
 
 [params]
 n_seats = 4                  # 2 through 8
-rounds = 6                   # prompts cycle through the six classic menus
+rounds = 6                   # prompts cycle through the six classic menus (or repeat one)
 reward = 100                 # cents each seat earns on a unanimous match
 partial_credit = 0           # cents to seats in a unique strict plurality when not unanimous (0 = pure coordination)
 pairwise_bonus = 0           # cents per other seat that made the same pick (0 = pure coordination)
 communication_banned = true  # no channel exists; only true is accepted
+prompt_mode = "cycle"        # "cycle" (6 distinct menus) | "repeat" (multi-round convergence test)
+repeat_prompt_id = "landmark" # menu repeated when prompt_mode = "repeat"

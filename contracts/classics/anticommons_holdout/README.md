@@ -8,7 +8,7 @@
 - **Website:** https://teamworkbench.ai/#tragedy-of-the-anticommons
 - **Tag:** Law & Economics
 
-> **Implementation Status:** Unreviewed single-model draft (`5` veto holders, complementary holdout collapse). Needs colleague review.
+> **Implementation Status:** Unreviewed single-model draft (`5` veto holders; supports both simultaneous and sequential approval-chain modes with late-mover extortion metrics and exact surplus conservation). Needs colleague review.
 
 ## Summary
 
