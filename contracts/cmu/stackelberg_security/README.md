@@ -1,12 +1,14 @@
 # 32 — Multi-Defender Stackelberg Security Game
 
 - **Contract ID:** `cmu/stackelberg_security`
-- **Status:** `SKELETON (unstarted)`
+- **Status:** `DRAFT (single-model, unreviewed)`
 - **Category:** Conflict, Deception & Security
 - **Origin / Year:** CMU (2011)
 - **Seats (Spec):** 4–6 agents
 - **Website:** https://teamworkbench.ai/#cmu-stackelberg-security
 - **Tag:** Team Patrol Coordination
+
+> **Implementation Status:** Full `TickKit` draft (`security_core.py` exact rational ORIGAMI Strong Stackelberg Equilibrium solver + Madow zero-overlap dependent rounding, empirical SSE regret & predictability metrics, optional private `defender_chat` & `surveillance_rounds`, 7 reference defender/attacker policies). Needs colleague review and live LLM calibration.
 
 ## Summary
 
@@ -33,9 +35,19 @@ Stackelberg (1934) and applied Security Games led by Fei Fang (CMU), Milind Tamb
 - [Tambe, M. (2011). Security and Game Theory. Cambridge University Press.](https://doi.org/10.1017/CBO9780511973031)
 - [Fang, F., Stone, P., & Tambe, M. (2015). When Security Games Go Green. IJCAI 2015.](https://www.ijcai.org/Proceedings/2015/Papers/363.pdf)
 
-## Implementing This Skeleton
+## Quickstart
 
-1. Inspect the `loop` helper primitives: `loop kit`
-2. Implement `contracts/cmu/stackelberg_security/contract.py` (using `loop.kit.TickKit` for native contracts, or `loop.adapter` when wrapping an upstream repository).
-3. Replace the skipped placeholder tests in `contracts/cmu/stackelberg_security/test_contract.py` with unit, privacy (`redact`), accounting/invariant, pause/resume, and live `loop run` checks.
-4. Update `status = "draft"` (or `"verified"` after review) in `contracts/cmu/stackelberg_security/contract.toml` and run `make test CONTRACT=cmu/stackelberg_security`.
+```bash
+# Pit exact SSE defender team against an adaptive empirical-best-response attacker at $0
+loop run contracts/cmu/stackelberg_security \
+  -s 3@py=policies:sse_team \
+  -s 1@py=policies:adaptive_attacker --seed 42
+loop inspect latest --lens public
+loop view latest
+```
+
+Run this contract's tests:
+
+```bash
+make test CONTRACT=cmu/stackelberg_security
+```

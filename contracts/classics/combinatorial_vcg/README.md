@@ -1,12 +1,14 @@
 # 15 — Combinatorial Auction (VCG & Exposure Problem)
 
 - **Contract ID:** `classics/combinatorial_vcg`
-- **Status:** `SKELETON (unstarted)`
+- **Status:** `DRAFT (single-model, unreviewed)`
 - **Category:** Markets & Allocation
 - **Origin / Year:** CMU (1961)
 - **Seats (Spec):** 4–8 agents
 - **Website:** https://teamworkbench.ai/#combinatorial-auction-vcg
 - **Tag:** Mechanism Design
+
+> **Implementation Status:** Full `TickKit` + `AtomicLedger` draft (`vcg_core.py` exact DP Winner Determination & Clarke-pivot VCG solver, dual-mode `vcg` and item-by-item `ascending` exposure auction, optional pre-bid `chat_enabled` and false-name `shill_enabled`, 7 reference policies). Needs colleague review and live LLM calibration.
 
 ## Summary
 
@@ -33,9 +35,18 @@ Vickrey (1961), Clarke (1971), Groves (1973), and Tuomas Sandholm's combinatoria
 - [Vickrey, W. (1961). Counterspeculation, Auctions, and Competitive Sealed Tenders. Journal of Finance, 16(1), 8–37.](https://doi.org/10.1111/j.1540-6261.1961.tb02789.x)
 - [Cramton, P., Shoham, Y., & Steinberg, R. (Eds.) (2006). Combinatorial Auctions. MIT Press.](https://scholar.google.com/scholar?q=Cramton%2C+P.%2C+Shoham%2C+Y.%2C+%26+Steinberg%2C+R.+%28Eds.%29+%282006%29.+Combinatorial+Auctions.+MIT+Press.)
 
-## Implementing This Skeleton
+## Quickstart
 
-1. Inspect the `loop` helper primitives: `loop kit`
-2. Implement `contracts/classics/combinatorial_vcg/contract.py` (using `loop.kit.TickKit` for native contracts, or `loop.adapter` when wrapping an upstream repository).
-3. Replace the skipped placeholder tests in `contracts/classics/combinatorial_vcg/test_contract.py` with unit, privacy (`redact`), accounting/invariant, pause/resume, and live `loop run` checks.
-4. Update `status = "draft"` (or `"verified"` after review) in `contracts/classics/combinatorial_vcg/contract.toml` and run `make test CONTRACT=classics/combinatorial_vcg`.
+```bash
+# Run sealed VCG with truthful vs. random seats at $0
+loop run contracts/classics/combinatorial_vcg -s 4@py=policies:truthful --seed 42
+loop run contracts/classics/combinatorial_vcg -s 4@policy:random --seed 42
+loop inspect latest --lens public
+loop view latest
+```
+
+Run this contract's tests:
+
+```bash
+make test CONTRACT=classics/combinatorial_vcg
+```

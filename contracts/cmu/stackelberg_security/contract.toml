@@ -2,12 +2,20 @@
 id = "cmu/stackelberg_security"
 number = 32
 category = "Conflict, Deception & Security"
-version = "0.0.1"
-status = "skeleton"
-review = "unstarted"
+version = "0.1.0"
+status = "draft"
+review = "single_model_draft"
 seats = 4
 website = "https://teamworkbench.ai/#cmu-stackelberg-security"
 description = "A team of 3–5 cooperative defenders with limited patrol budgets must coordinate randomized coverage across N shared targets while adaptive attackers observe gaps and strike."
 
-# [params]
-# Define default contract parameters here once implemented.
+[params]
+n_defenders = 3               # cooperative defenders, 2..5 (seat_00..seat_{D-1})
+n_attackers = 1               # adaptive attackers, 1..2 (seat_{D}..seat_{D+A-1})
+n_targets = 6                 # asymmetric targets (0..n_targets-1), 3..12
+patrol_budget = 1             # targets patrolled per defender per round, 1..3 (D * B < n_targets)
+rounds = 15                   # total rounds per trial (including surveillance_rounds)
+surveillance_rounds = 0       # initial observation-only patrol rounds before attacker strikes
+defender_chat = false         # true: private defender-only chat tick before each round
+payoff_profile = "asymmetric" # "asymmetric" (general-sum SSG) or "zero_sum"
+history_window = 0            # past rounds of history re-shown each round; 0 = all

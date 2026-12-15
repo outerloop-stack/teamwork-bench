@@ -4,7 +4,7 @@ Multi-agent economic, governance, and coordination contract benchmark built on [
 
 - **Catalog:** [teamworkbench.ai](https://teamworkbench.ai/) (36 contracts across 5 domains)
 - **Runtime:** [`outerloop-stack/loop`](https://github.com/outerloop-stack/loop) (`loops-cli>=0.2.5`)
-- **Current coverage:** **1 `verified`** · **19 `draft`** (2 multi-model panel drafts, 17 unreviewed single-model drafts) · **16 `skeleton`**
+- **Current coverage:** **1 `verified`** · **21 `draft`** (2 multi-model panel drafts, 19 unreviewed single-model drafts) · **14 `skeleton`**
 
 > **Status transparency:** Only contracts tagged `status = "verified"` have completed multi-model panel review and verification. Contracts tagged `status = "draft"` pass automated tests locally but have **not** yet been human-verified or calibrated on live frontier LLMs. Contracts tagged `status = "skeleton"` contain the verbatim spec from [teamworkbench.ai](https://teamworkbench.ai/) and a starter `contract.py` ready to fill in.
 
@@ -68,7 +68,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow to fill in a `skeleton` 
 | `12` | [Continuous Double Auction (Order-Book Price Discovery)](contracts/classics/double_auction/README.md)<br>`classics/double_auction` | `draft` | 10–20 agents | Purdue / Chapman (1962) | [card](https://teamworkbench.ai/#continuous-double-auction) |
 | `13` | [Diamond–Dybvig Bank Run (Global Game Flash Crash)](contracts/classics/diamond_dybvig/README.md)<br>`classics/diamond_dybvig` | `draft` *(panel)* | 15–30 agents | U. of Chicago (1983) | [card](https://teamworkbench.ai/#diamond-dybvig-bank-run) |
 | `14` | [Winner's Curse (Common-Value Auction)](contracts/classics/winners_curse/README.md)<br>`classics/winners_curse` | `draft` | 4–10 agents | Stanford (1971) | [card](https://teamworkbench.ai/#winners-curse-auction) |
-| `15` | [Combinatorial Auction (VCG & Exposure Problem)](contracts/classics/combinatorial_vcg/README.md)<br>`classics/combinatorial_vcg` | `skeleton` | 4–8 agents | CMU (1961) | [card](https://teamworkbench.ai/#combinatorial-auction-vcg) |
+| `15` | [Combinatorial Auction (VCG & Exposure Problem)](contracts/classics/combinatorial_vcg/README.md)<br>`classics/combinatorial_vcg` | `draft` | 4–8 agents | CMU (1961) | [card](https://teamworkbench.ai/#combinatorial-auction-vcg) |
 | `16` | [Kidney Exchange (Multi-Way Barter Cycle)](contracts/cmu/kidney_exchange/README.md)<br>`cmu/kidney_exchange` | `draft` | 6–15 agents | CMU / Stanford (2004) | [card](https://teamworkbench.ai/#cmu-kidney-exchange) |
 | `17` | [Envy-Free Cake Cutting (Fair Division)](contracts/classics/cake_cutting/README.md)<br>`classics/cake_cutting` | `draft` | 3–4 agents | Harvard / CMU (1948) | [card](https://teamworkbench.ai/#envy-free-cake-cutting) |
 | `18` | [Gift-Exchange Market (Incomplete Contracts)](contracts/classics/gift_exchange/README.md)<br>`classics/gift_exchange` | `draft` | 6–10 agents | U. of Zurich (1993) | [card](https://teamworkbench.ai/#fehr-gift-exchange) |
@@ -95,7 +95,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow to fill in a `skeleton` 
 | `29` | [Resistance-Eval & Interrupt-Fixed Spyfall](contracts/outerloop/resistance-eval/README.md)<br>`outerloop/resistance-eval` | `skeleton` | 4–5 agents | CMU / Fujitsu (2026) | [card](https://teamworkbench.ai/#outerloop-resistance-eval) · [upstream](https://github.com/Keyu-He/Social_Gym_Spartan) |
 | `30` | [Social Deduction & Bluffing Pack (Werewolves, Coup, Bohnanza)](contracts/outerloop/social-deduction-pack/README.md)<br>`outerloop/social-deduction-pack` | `skeleton` | 4–8 agents | CMU / Fujitsu (2026) | [card](https://teamworkbench.ai/#social-deduction-bluffing-pack) · [upstream](https://github.com/Keyu-He/Social_Gym_Spartan) |
 | `31` | [Dollar Auction & Multiplayer Chicken (Escalation Spirals)](contracts/classics/dollar_auction_chicken/README.md)<br>`classics/dollar_auction_chicken` | `draft` | 3–5 agents | Yale (1971) | [card](https://teamworkbench.ai/#dollar-auction-chicken) |
-| `32` | [Multi-Defender Stackelberg Security Game](contracts/cmu/stackelberg_security/README.md)<br>`cmu/stackelberg_security` | `skeleton` | 4–6 agents | CMU (2011) | [card](https://teamworkbench.ai/#cmu-stackelberg-security) |
+| `32` | [Multi-Defender Stackelberg Security Game](contracts/cmu/stackelberg_security/README.md)<br>`cmu/stackelberg_security` | `draft` | 4–6 agents | CMU (2011) | [card](https://teamworkbench.ai/#cmu-stackelberg-security) |
 
 ### Epistemics & Mechanisms
 

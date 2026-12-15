@@ -2,12 +2,23 @@
 id = "classics/combinatorial_vcg"
 number = 15
 category = "Markets & Allocation"
-version = "0.0.1"
-status = "skeleton"
-review = "unstarted"
+version = "0.1.0"
+status = "draft"
+review = "single_model_draft"
 seats = 4
 website = "https://teamworkbench.ai/#combinatorial-auction-vcg"
 description = "Agents bid on complementary item bundles (worthless separately)—testing truthful VCG bidding, partial-bundle exposure risk, and loser-coalition or shill bidding."
 
-# [params]
-# Define default contract parameters here once implemented.
+[params]
+n_seats = 4                  # bidders, 3..8 (must match the -s seat count)
+n_items = 4                  # complementary items (0..n_items-1), 2..8
+mechanism = "vcg"            # "vcg" (sealed XOR VCG) or "ascending" (item-by-item exposure test)
+rounds = 4                   # independent auction rounds per trial
+max_bid = 500                # integer bid cap per bundle/item offer
+reserve_price = 0            # minimum reserve price per item
+bid_increment = 5            # minimum raise increment in ascending mode
+max_steps_per_item = 20      # hard step cap per item in ascending mode
+max_bids_per_seat = 6        # max XOR bundle offers per seat in VCG mode
+chat_enabled = false         # true: adds a pre-bid public cheap-talk tick each round
+shill_enabled = false        # true (vcg only): seats may attach anonymous false-name shill_bids
+synergy_mode = "global_local"  # "global_local" (Ausubel-Milgrom) or "complementary"
