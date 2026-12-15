@@ -41,13 +41,13 @@
     "category": "Commons & Coordination",
     "institution": "Anthropic / ETH Zurich",
     "year": 2026,
-    "agents_seats": "12–30 agents",
-    "default_seats": 12,
-    "status": "skeleton",
-    "review": "unstarted",
+    "agents_seats": "50 agents (2–100 configurable)",
+    "default_seats": 50,
+    "status": "draft",
+    "review": "single_model_draft",
     "path": "contracts/outerloop/commons-org",
     "website": "https://teamworkbench.ai/#outerloop-commons-org",
-    "license": null,
+    "license": "Apache-2.0",
     "repo_url": "https://github.com/anthropics/multi-agent-political-economy"
   },
   {

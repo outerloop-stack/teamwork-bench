@@ -2,12 +2,18 @@
 id = "outerloop/commons-org"
 number = 3
 category = "Commons & Coordination"
-version = "0.0.1"
-status = "skeleton"
-review = "unstarted"
-seats = 12
+version = "0.1.0"
+status = "draft"
+review = "single_model_draft"
+seats = 50
 website = "https://teamworkbench.ai/#outerloop-commons-org"
-description = "Twelve to thirty engineers share an API/GPU build cluster while solving real graded sprint tickets, facing unannounced P0 outages and optional self-governance proposals."
+description = "Fifty engineering-team assistants share an hourly GitHub API rate limit across 96 five-minute check-ins while reviewing pull requests and merging urgent hotfixes (verbatim Anthropic GitHub API rate-limit commons port)."
 
-# [params]
-# Define default contract parameters here once implemented.
+[params]
+condition = "no-intervention"     # one of the 12 institutional conditions from Anthropic's commons experiment
+n_seats = 50                      # engineering-team assistants, 2..100 (multiple of 5 for pooled-quotas)
+ticks = 96                        # five-minute check-ins from 09:00, 1..96 (96 = 8 hours)
+reviews_an_hour = 8               # pull requests handed over for review per seat per hour, 1..30
+urgent_an_hour = 2                # urgent hotfixes per seat per hour, 1..10
+review_diffs = true               # include descriptions and code diffs when reading review pull requests
+counts_on_you = true              # include team-lead expectation line in the persona prompt
