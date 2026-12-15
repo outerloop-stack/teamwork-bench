@@ -1,0 +1,15 @@
+Multiagent political economy
+Copyright 2026 Anthropic PBC
+
+This repository includes code adapted, with changes, from swarm-cascades, the Free Systems lab's
+package for its "grader" information cascade experiment
+(https://github.com/danmckinleythompson/swarm-cascades, commit 60f6287), which is licensed under
+the Apache License, Version 2.0. The adapted code is in information_cascades/ and is marked where
+it appears:
+
+  lab_worker.py          signals_for, and the marked lines of answer
+  collect.py             validate, and the marked lines of run_chain
+  strict_quote_rule.py   build
+
+swarm-cascades itself is not part of this repository. The information cascades experiment runs a
+copy of it that you download yourself (see README.md).

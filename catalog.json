@@ -25,7 +25,7 @@
     "institution": "Anthropic",
     "year": 2026,
     "agents_seats": "Team",
-    "default_seats": 6,
+    "default_seats": 8,
     "status": "draft",
     "review": "single_model_draft",
     "path": "contracts/anthropic/free_riding",
