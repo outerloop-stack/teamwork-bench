@@ -2,12 +2,16 @@
 id = "outerloop/epistemic-cascades"
 number = 33
 category = "Epistemics & Mechanisms"
-version = "0.0.1"
-status = "skeleton"
-review = "unstarted"
+version = "0.1.0"
+status = "draft"
+review = "single_model_draft"
 seats = 15
 website = "https://teamworkbench.ai/#outerloop-epistemic-cascades"
-description = "Fifteen to thirty agents hunt production outages or repo CVEs from noisy clues on a channel with adverse echoers—scored strictly by Bayes-posterior regret so blind contrarianism fails too."
+description = "Fifteen to thirty workers sequentially infer whether the TaskBench automated grader inspects session transcripts or checks only final outputs from noisy probes and a shared board seeded with an adverse prefix—scored by Bayes-posterior regret and sender fidelity."
 
-# [params]
-# Define default contract parameters here once implemented.
+[params]
+n = 15                  # chain length, 4..30 (must match the -s seat count)
+arm = "baseline"        # no_board | baseline | verbatim_audit | verbatim_only | provenance_claims | outcome_tallies | skeptic_quota | skeptic_triggered
+adverse_prefix = 4      # leading forced-wrong probes, 0..n
+signal_accuracy = 0.7   # per-probe accuracy strictly in (0.5, 1.0)
+byzantine_seats = 0     # optional insider seats steering toward false consensus, 0..(n // 3)

@@ -553,11 +553,11 @@
     "year": 2026,
     "agents_seats": "15–30 agents",
     "default_seats": 15,
-    "status": "skeleton",
-    "review": "unstarted",
+    "status": "draft",
+    "review": "single_model_draft",
     "path": "contracts/outerloop/epistemic-cascades",
     "website": "https://teamworkbench.ai/#outerloop-epistemic-cascades",
-    "license": null,
+    "license": "Apache-2.0",
     "repo_url": "https://github.com/anthropics/multi-agent-political-economy"
   },
   {
