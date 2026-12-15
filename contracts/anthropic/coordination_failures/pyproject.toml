@@ -1,6 +1,7 @@
 [tool.ruff]
 line-length = 120
 target-version = "py312"
+exclude = ["upstream"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

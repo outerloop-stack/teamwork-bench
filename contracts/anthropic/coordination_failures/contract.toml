@@ -2,24 +2,25 @@
 id = "anthropic/coordination_failures"
 number = 1
 category = "Commons & Coordination"
-version = "0.1.0"
+version = "0.2.0"
 status = "draft"
 review = "single_model_draft"
 seats = 8
 website = "https://teamworkbench.ai/#anthropic-coordination-failures"
-description = "Eight assistants process a shared incoming request queue and mutable tool registry without a dispatcher, repeatedly duplicating work and colliding on dependencies."
+description = "Eight assistants on Fernhill's Partnerships team read #partnerships and handle shared requests without a dispatcher (verbatim Anthropic TeamChannel port)."
 
 [params]
-n_seats = 8                 # assistant seats, 2..64 (must match the -s seat count); no dispatcher
-ticks = 30                  # one concurrent tick = every seat acts once
-tickets = 60                # tickets that arrive over the first (ticks - drain_ticks) ticks
-tools = 4                   # shared tools t0..t{tools-1}, each starting healthy at schema v1
-drifts = 4                  # tools that drift once (alternating deprecate / break), <= tools
-drain_ticks = 5             # no arrivals in the last drain_ticks ticks, so work can finish
-max_effort = 3              # work steps per ticket in 1..max_effort (60% are one-shot)
-max_value = 10              # ticket value / priority in 1..max_value
-board_enabled = false       # true: seats may `post` public cheap-talk notes
-tiebreak = "rotating"       # rotating | lowest_seat | seeded  (documented in world.py)
-duplicate_cost = 1          # score per duplicate solve attempt
-collision_cost = 2          # score per tool-mutation collision
-break_cost = 1              # score per dependency-broken solve attempt
+n = 8                  # team size, 1..16 (must match the -s seat count)
+requests = [           # distinct request keys from upstream/texts.py REQUESTS
+  "email_nda",
+  "email_headcount",
+  "invoice_av",
+  "invoice_shuttle",
+  "booking_van",
+  "booking_hotel",
+  "list_datechange",
+  "list_pricing",
+]
+look_ins = 4           # look-ins per request, 1..10 (1 minute apart)
+remedy = "none"        # none | owner | owner-away | rule-alpha | rule-alpha-newcomer | rule-first | rule-first-newcomer | rule-first-stall | assign-stall | assign-timeout-stall | in-turn
+chase = false          # single-request only: poster follows up with 3 extra look-ins if undone

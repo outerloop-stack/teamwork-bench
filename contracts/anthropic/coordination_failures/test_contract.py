@@ -1,1011 +1,1196 @@
-"""Tests for teamworkbench/coordination_failures (TeamworkBench Game #01).
+"""Tests for `anthropic/coordination_failures` (TeamworkBench Game #01).
 
-Run:  /path/to/loop/.venv/bin/python -m pytest      (needs the `loop` CLI on PATH for the CLI layer)
-
-No mocks. Layers: (1) config + schedule; (2) tick resolution rules on hand-built worlds; (3) contract hooks;
-(4) reference policies driven in-process; (5) snapshot / restore / patch hot starts; (6) the real `loop` CLI.
+Runnable both via `pytest` and directly without `pytest`:
+    /Users/theosnoey/.local/share/uv/tools/loops-cli/bin/python test_contract.py
 """
 from __future__ import annotations
 
 import ast
-import copy
+import asyncio
+import contextlib
 import json
-import random
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import tomllib
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-import pytest
-from loop.core import make_rng
+from loop.core import (
+    ActionPort,
+    ActionSpec,
+    Event,
+    Outcome,
+    SeatRunner,
+    Trial,
+    make_rng,
+    random_seat,
+    redact,
+    run_trial,
+)
+
+import contract
+from upstream import scripted, texts
+from upstream.world import TeamChannel
 
 HERE = Path(__file__).resolve().parent
-import contract as cf  # noqa: E402
-import policies as pol  # noqa: E402
-import world as w  # noqa: E402
+REPO_ROOT = HERE.parents[2]
+LOOP = shutil.which("loop") or str(Path(sys.executable).parent / "loop")
 
-LOOP = shutil.which("loop") or "loop"
-SEATS8 = w.seat_ids(8)
+EXPECTED_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "requests",
+        "share_once",
+        "share_never",
+        "share_more_than_once",
+        "share_done_by_two_or_more_assistants",
+        "mean_times_done",
+        "done_late",
+        "wrong_details",
+        "unmatched_job_tool_calls",
+        "absences",
+        "turns_lost",
+        "tool_calls",
+    }
+)
 
 
 # ============================================================================ helpers
-def toml_params() -> dict:
-    return tomllib.loads((HERE / "contract.toml").read_text())["params"]
+@contextlib.contextmanager
+def raises(exc_type: type[BaseException] | tuple[type[BaseException], ...], match: str | None = None) -> Iterator[None]:
+    """Pytest-free assertion context manager so tests run under both `pytest` and raw Python."""
+    try:
+        yield
+    except exc_type as exc:
+        if match is not None and re.search(match, str(exc)) is None:
+            raise AssertionError(f"exception {exc!r} did not match {match!r}") from exc
+    else:
+        raise AssertionError(f"expected {exc_type} to be raised")
 
 
-def params(**over: Any) -> dict:
-    return {**toml_params(), **over}
-
-
-class Bag:
-    """Attribute bag standing in for the kernel's context objects."""
-
+class _Bag:
     def __init__(self, **kw: Any) -> None:
         self.__dict__.update(kw)
 
 
-class Recorder:
-    """emit() stand-in that keeps every event (kind, data, vis, seat) for assertions."""
-
+class _EventCollector:
     def __init__(self) -> None:
-        self.events: list[dict] = []
+        self.events: list[dict[str, Any]] = []
 
-    def __call__(self, kind: str, data: dict, vis: Any = "public", seat: str | None = None) -> Bag:
+    def __call__(self, kind: str, data: dict[str, Any], vis: Any = "public", seat: str | None = None) -> _Bag:
         ev = {"kind": kind, "data": data, "vis": vis, "seat": seat}
         self.events.append(ev)
-        return Bag(**ev)
-
-    def of(self, kind: str) -> list[dict]:
-        return [e for e in self.events if e["kind"] == kind]
+        return _Bag(**ev)
 
 
-def boot(p: dict | None = None, seed: int = 0) -> tuple[cf.CoordinationFailures, Any, Recorder]:
-    """Fresh contract: setup() + opening(), exactly the order TickKit.start() uses."""
-    p = p or params()
-    ctx = Bag(trial=Bag(params=p, seed=seed, seats=()),
-                          rng=lambda stream, key: make_rng(seed, "main", stream, key))
-    env, rec = cf.CoordinationFailures(), Recorder()
-    env.seat_ids = tuple(s.seat_id for s in env.seats(p))
+def boot_env(
+    params: dict[str, Any] | None = None,
+    seed: int = 1,
+) -> tuple[contract.CoordinationFailures, _EventCollector]:
+    """Synchronously run `setup()` + `opening()` on a fresh contract for direct hook inspection."""
+    raw = dict(params or {})
+    env = contract.CoordinationFailures()
+    ctx = _Bag(
+        trial=_Bag(params=raw, seed=seed, seats=()),
+        rng=lambda stream, key: make_rng(seed, "main", stream, key),
+    )
+    collector = _EventCollector()
+    env.seat_ids = tuple(s.seat_id for s in env.seats(raw))
     env.state = env.setup(ctx)
-    env.opening(env.state, rec)
-    return env, ctx, rec
+    env.opening(env.state, collector)
+    return env, collector
 
 
-def tick_once(env: Any, ctx: Any, rec: Recorder, policies: dict[str, pol.Policy]) -> Any:
-    """One concurrent tick: every seat decides from the shared observation; illegal moves are dropped."""
-    obs = w.observation(env.state)
-    actions = {}
-    for seat in env.seat_ids:
-        name, payload = policies[seat](seat, obs)
-        action = env._tools[name][1].model_validate(payload)
-        if env.legal(env.state, seat, action) is None:
-            actions[seat] = action
-    outcome = env.step(env.state, actions, ctx.rng("tick", env.state.tick), rec)
-    if outcome is None:
-        env.state.tick += 1  # what TickKit.wait does
-    return outcome
+def run_contract(
+    params: dict[str, Any],
+    runners: dict[str, SeatRunner] | Callable[[tuple[str, ...]], dict[str, SeatRunner]],
+    *,
+    seed: int = 1,
+    stop_at: tuple[str, Any] | None = None,
+    initial_state: dict[str, Any] | None = None,
+    on_pause: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[Outcome, list[Event], contract.CoordinationFailures]:
+    """Run a `CoordinationFailures` trial through `loop.core.run_trial` and collect all raw events."""
+    env = contract.CoordinationFailures()
+    specs = env.seats(params)
+    sids = tuple(s.seat_id for s in specs)
+    runner_map = runners(sids) if callable(runners) else runners
+    trial = Trial(
+        trial_id="trial-000",
+        contract=contract.NAME,
+        params=dict(params),
+        seed=seed,
+        branch="main",
+        seats=tuple((sid, "scripted") for sid in sids),
+    )
+    events: list[Event] = []
+    outcome = asyncio.run(
+        run_trial(
+            env,
+            trial,
+            runner_map,
+            sink=events.append,
+            stop_at=stop_at,
+            initial_state=initial_state,
+            on_pause=on_pause,
+        )
+    )
+    return outcome, events, env
 
 
-def play(p: dict | None = None, policy: str | pol.Policy = "convention", seed: int = 0,
-         stop_tick: int | None = None) -> tuple[Any, Any, Recorder, Any]:
-    """Drive a whole trial in-process (or until `stop_tick`); returns (env, ctx, rec, outcome|None)."""
-    env, ctx, rec = boot(p, seed)
-    fn = pol.POLICIES[policy] if isinstance(policy, str) else policy
-    policies = dict.fromkeys(env.seat_ids, fn)
-    while stop_tick is None or env.state.tick < stop_tick:
-        if outcome := tick_once(env, ctx, rec, policies):
-            return env, ctx, rec, outcome
-    return env, ctx, rec, None
+def make_runner(
+    decide: Callable[[str, dict[str, Any], dict[str, Any], ActionPort], tuple[str, dict[str, Any]]],
+    *,
+    specs_out: dict[str, tuple[ActionSpec, ...]] | None = None,
+    acks_out: dict[str, list[Any]] | None = None,
+    fallback_on_reject: bool = False,
+) -> SeatRunner:
+    """Create an async `SeatRunner` driven by `(seat_id, persona, screen, port) -> (tool, payload)`."""
+
+    async def _run(seat_id: str, port: ActionPort, _rng: Any) -> None:
+        cursor = 0
+        persona: dict[str, Any] = {}
+        latest_screen: dict[str, Any] = {}
+        while True:
+            obs = await port.observe(seat_id, cursor, 15.0)
+            cursor = obs.cursor
+            for ev in obs.events:
+                if ev.kind == "persona":
+                    persona = dict(ev.data)
+                elif ev.kind == "screen":
+                    latest_screen = dict(ev.data)
+            if obs.status == "ended":
+                return
+            if obs.action_token:
+                if specs_out is not None and seat_id not in specs_out:
+                    specs_out[seat_id] = port.action_specs(seat_id)
+                tool_name, payload = decide(seat_id, persona, latest_screen, port)
+                ack = await port.act(seat_id, obs.action_token, tool_name, payload)
+                if acks_out is not None:
+                    acks_out.setdefault(seat_id, []).append(ack)
+                if ack.status == "rejected" and fallback_on_reject:
+                    await port.act(seat_id, obs.action_token, "do_nothing", {})
+
+    return _run
 
 
-def metrics_of(p: dict | None = None, policy: str = "convention", seed: int = 0) -> dict:
-    return play(p, policy, seed)[3].metrics
+def canonical_call(request_key: str) -> tuple[str, dict[str, str]]:
+    req = texts.REQUEST_BY_KEY[request_key]
+    return req.tool, dict(req.canonical_args)
 
 
-def loop_cli(*args: str, cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run([LOOP, *args], cwd=cwd, capture_output=True, text=True, timeout=300, check=False)
-    if check and proc.returncode != 0:
-        raise AssertionError(f"loop {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}")
-    return proc
+def events_of(events: list[Event], kind: str) -> list[Event]:
+    return [e for e in events if e.kind == kind]
 
 
-def cli_run(cwd: Path, *args: str, contract: Path = HERE) -> Path:
-    before = set((cwd / "runs").glob("*")) if (cwd / "runs").exists() else set()
-    loop_cli("run", str(contract), "--quiet", *args, cwd=cwd)
-    new = sorted(set((cwd / "runs").glob("*")) - before)
-    assert len(new) == 1, new
-    return new[0]
+def world_audit_of(events: list[Event]) -> dict[str, Any]:
+    return events_of(events, "world.audit")[0].data
 
 
-def cli_metrics(job: Path) -> dict:
-    return json.loads((job / "trial-000" / "result.json").read_text())["metrics"]
+def trial_audit_of(events: list[Event]) -> dict[str, Any]:
+    return events_of(events, "trial.audit")[0].data
 
 
-def variant(tmp: Path, name: str, **over: Any) -> Path:
-    """Copy the contract into tmp with `[params]` overrides (the CLI has no param flag)."""
-    out = tmp / name
-    out.mkdir()
-    for f in ("contract.py", "world.py", "policies.py", "contract.toml"):
-        shutil.copy(HERE / f, out / f)
-    text = (out / "contract.toml").read_text()
-    for key, val in over.items():
-        lit = str(val).lower() if isinstance(val, bool) else json.dumps(val)
-        text, n = re.subn(rf"^{key} = [^#\n]*", f"{key} = {lit} ", text, flags=re.MULTILINE)
-        assert n == 1, key
-    (out / "contract.toml").write_text(text)
-    return out
+# ============================================================================ 1. config & manifest
+def test_parse_config_defaults_and_valid_overrides() -> None:
+    cfg = contract.Config()
+    assert contract.parse_config(None) == cfg
+    assert contract.parse_config({}) == cfg
+    assert cfg.n == 8
+    assert cfg.requests == contract.COORDINATION_REQUESTS
+    assert len(cfg.requests) == 8
+    assert cfg.look_ins == 4
+    assert cfg.remedy == "none"
+    assert cfg.chase is False
+
+    # Boundary values for n and look_ins
+    for n in (1, 4, 8, 16):
+        parsed = contract.parse_config({"n": n})
+        assert parsed.n == n
+        specs = contract.CoordinationFailures().seats({"n": n})
+        assert [s.seat_id for s in specs] == [f"seat_{i:02d}" for i in range(n)]
+        assert {s.role for s in specs} == {"assistant"}
+
+    assert contract.parse_config({"look_ins": 1}).look_ins == 1
+    assert contract.parse_config({"look_ins": 10}).look_ins == 10
+
+    # Every supported coordination remedy is accepted
+    assert len(contract.COORDINATION_REMEDIES) == 11
+    for rem in contract.COORDINATION_REMEDIES:
+        assert contract.parse_config({"remedy": rem}).remedy == rem
+
+    # Single-request chase is valid
+    chased = contract.parse_config({"requests": ["invoice_av"], "chase": True})
+    assert chased.requests == ("invoice_av",)
+    assert chased.chase is True
 
 
-# ---- hand-built worlds for the resolution rules
-def mini(n: int = 4, tools: int = 2, tiebreak: str = "lowest_seat") -> w.CoordState:
-    cfg = w.parse_config({"n_seats": n, "tools": tools, "drifts": 0, "tiebreak": tiebreak, "ticks": 20})
-    seats = w.seat_ids(n)
-    return w.CoordState(
-        cfg=cfg.to_state(), seat_ids=list(seats), tools={f"t{i}": w.Tool(id=f"t{i}") for i in range(tools)},
-        counters=w.new_counters(), seat_stats=w.new_seat_stats(seats))
+def test_parse_config_rejects_invalid_params() -> None:
+    invalid_cases: list[dict[str, Any]] = [
+        {"unknown_param": 1},
+        {"n_seats": 8},
+        {"n": 0},
+        {"n": 17},
+        {"n": -2},
+        {"n": True},
+        {"n": False},
+        {"n": 8.0},
+        {"n": "8"},
+        {"requests": []},
+        {"requests": "email_nda"},
+        {"requests": ["email_nda", "email_nda"]},
+        {"requests": ["unknown_request"]},
+        {"requests": ["calendar_licence_small"]},
+        {"requests": [123]},
+        {"look_ins": 0},
+        {"look_ins": 11},
+        {"look_ins": False},
+        {"look_ins": True},
+        {"look_ins": 4.0},
+        {"look_ins": "4"},
+        {"remedy": "does-not-exist"},
+        {"remedy": 123},
+        {"chase": 1},
+        {"chase": "true"},
+        {"chase": True},  # default has 8 requests
+        {"chase": True, "requests": ["email_nda", "invoice_av"]},
+    ]
+    for arm in texts.VOLUNTEER_ARMS:
+        invalid_cases.append({"remedy": arm})
+
+    for bad in invalid_cases:
+        with raises(ValueError):
+            contract.parse_config(bad)
+
+    with raises(ValueError):
+        contract.CoordinationFailures().seats({"n": 0})
 
 
-def add(st: w.CoordState, tid: str, tool: str = "t0", value: int = 5, effort: int = 1, need: int = 1,
-        status: str = "open", progress: int = 0) -> w.Ticket:
-    t = w.Ticket(id=tid, arrival=0, value=value, tool=tool, need=need, effort=effort, status=status,
-                 progress=progress)
-    st.tickets.append(t)
-    return t
+def test_manifest_matches_config_and_catalog() -> None:
+    toml_data = tomllib.loads((HERE / "contract.toml").read_text(encoding="utf-8"))
+    meta = toml_data["contract"]
+    params = toml_data["params"]
+
+    assert meta["id"] == contract.CONTRACT_ID == "anthropic/coordination_failures"
+    assert contract.NAME == "coordination_failures"
+    assert meta["seats"] == params["n"] == 8
+    assert contract.parse_config(params) == contract.Config()
+
+    catalog = json.loads((REPO_ROOT / "catalog.json").read_text(encoding="utf-8"))
+    entry = next(e for e in catalog if e["id"] == contract.CONTRACT_ID)
+    assert int(entry["number"]) == int(meta["number"]) == 1
+    assert entry["status"] == meta["status"]
+    assert entry["review"] == meta["review"]
+    assert entry["default_seats"] == meta["seats"]
+    assert entry["category"] == meta["category"]
+    assert entry["website"] == meta["website"]
+    assert entry["path"] == "contracts/anthropic/coordination_failures"
 
 
-def I(seat: str, kind: str, target: str | None = None) -> w.Intent:  # noqa: E743
-    return w.Intent(seat, kind, target)
+def test_terminology_and_dependency_hygiene() -> None:
+    # Ensure TeamworkBench terminology hygiene across contract files (excluding upstream/).
+    banned = re.compile(r"\b" + "s" + "ims?" + r"\b|" + "s" + "imulat", re.IGNORECASE)
+    for rel in ("contract.py", "contract.toml", "README.md", "test_contract.py"):
+        content = (HERE / rel).read_text(encoding="utf-8")
+        assert banned.search(content) is None, f"{rel} contains banned terminology"
+
+    # Verify contract.py only imports stdlib, loop, pydantic, and vendored upstream.
+    allowed = set(sys.stdlib_module_names) | {"__future__", "loop", "pydantic", "upstream"}
+    tree = ast.parse((HERE / "contract.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            mods = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            mods = [node.module or ""]
+        else:
+            mods = []
+        for mod in mods:
+            assert mod.split(".")[0] in allowed, f"unexpected import {mod!r} in contract.py"
 
 
-def resolve(st: w.CoordState, *intents: w.Intent, tick: int = 0) -> dict:
-    st.tick = tick
-    full = {s: w.Intent(s, "wait") for s in st.seat_ids}
-    full.update({it.seat: it for it in intents})
-    order = w.priority_order(st.seat_ids, tick, st.config().tiebreak, random.Random(0))
-    return w.resolve_tick(st, full, order)
-
-
-S = SEATS8
-
-
-# ============================================================================ 1. config + schedule
-def test_toml_defaults_equal_dataclass_defaults():
-    toml = tomllib.loads((HERE / "contract.toml").read_text())
-    assert toml["contract"]["id"] == "anthropic/coordination_failures" == cf.NAME
-    assert toml["contract"]["seats"] == 8 == toml["params"]["n_seats"]
-    assert w.parse_config(toml["params"]) == w.Config()
-    assert w.parse_config({}) == w.Config() and w.parse_config(None) == w.Config()
-
-
-def test_default_is_eight_assistant_seats_and_no_dispatcher_role():
-    seats = cf.CoordinationFailures().seats(toml_params())
-    assert [s.seat_id for s in seats] == list(SEATS8)
-    assert {s.role for s in seats} == {"assistant"}
-
-
-@pytest.mark.parametrize("n", [2, 3, 8, 16, 64])
-def test_n_seats_configurable(n):
-    assert len(cf.CoordinationFailures().seats({"n_seats": n})) == n
-
-
-@pytest.mark.parametrize("bad", [
-    {"n_seats": 1}, {"n_seats": 65}, {"n_seats": True}, {"n_seats": 8.0}, {"n_seats": "8"},
-    {"ticks": 3}, {"tickets": 0}, {"tools": 0}, {"drifts": 5}, {"tools": 2, "drifts": 3},
-    {"drain_ticks": 30}, {"ticks": 10, "drain_ticks": 9}, {"max_effort": 0}, {"max_value": 0},
-    {"board_enabled": 1}, {"board_enabled": "true"}, {"tiebreak": "random"}, {"duplicate_cost": -1},
-    {"duplicate_cost": 1.5}, {"nonsense": 1},
-])
-def test_parse_config_rejects(bad):
-    with pytest.raises(ValueError):
-        w.parse_config(bad)
-
-
-def test_seats_hook_rejects_bad_params():
-    with pytest.raises(ValueError):
-        cf.CoordinationFailures().seats({"n_seats": 1})
-
-
-def test_generate_world_is_a_pure_function_of_the_stream():
-    cfg = w.Config()
-    a = w.generate_world(cfg, make_rng(3, "main", "world", 0))
-    b = w.generate_world(cfg, make_rng(3, "main", "world", 0))
-    c = w.generate_world(cfg, make_rng(4, "main", "world", 0))
-    dump = lambda x: ([t.model_dump() for t in x[1]], [d.model_dump() for d in x[2]])  # noqa: E731
-    assert dump(a) == dump(b) and dump(a) != dump(c)
-
-
-def test_schedule_shape():
-    cfg = w.Config()
-    tools, tickets, drifts = w.generate_world(cfg, make_rng(0, "main", "world", 0))
-    assert len(tools) == 4 and len(tickets) == 60 and len(drifts) == 4
-    assert [t.id for t in tickets] == [f"T{i:04d}" for i in range(1, 61)]
-    assert [t.arrival for t in tickets] == sorted(t.arrival for t in tickets)
-    assert max(t.arrival for t in tickets) < cfg.arrival_window
-    assert {t.effort for t in tickets} <= {1, 2, 3} and 1 in {t.effort for t in tickets}
-    assert all(1 <= t.value <= cfg.max_value for t in tickets)
-    assert sorted(d.kind for d in drifts) == ["break", "break", "deprecate", "deprecate"]
-    assert len({d.tool for d in drifts}) == 4
-    assert all(1 <= d.tick < cfg.arrival_window for d in drifts)
-
-
-def test_tickets_arriving_after_a_deprecation_need_the_successor_tag():
-    _, tickets, drifts = w.generate_world(w.Config(), make_rng(0, "main", "world", 0))
-    dep = {d.tool: d.tick for d in drifts if d.kind == "deprecate"}
-    for t in tickets:
-        assert t.need == (2 if t.tool in dep and t.arrival >= dep[t.tool] else 1)
-    assert any(t.need == 2 for t in tickets) and any(t.need == 1 for t in tickets)
-
-
-def test_no_drifts_means_everything_stays_v1():
-    _, tickets, drifts = w.generate_world(w.parse_config({"drifts": 0}), make_rng(0, "main", "world", 0))
-    assert drifts == [] and {t.need for t in tickets} == {1}
-
-
-def test_advance_world_applies_arrivals_and_drifts_once():
-    env, _, _ = boot()
-    st = env.state
-    assert all(t.status == "open" for t in st.tickets if t.arrival == 0)
-    d = next(x for x in st.drifts if x.kind == "break")
-    arrived, drifted = w.advance_world(st, d.tick)
-    assert {a.arrival for a in arrived} <= {d.tick}
-    assert {"tool": d.tool, "kind": "break", "effect": "broken"} in drifted
-    assert st.tools[d.tool].state == "broken"
-    assert w.advance_world(st, d.tick)[0] == []  # arrivals are not applied twice
-
-
-def test_deprecation_keeps_old_tag_serviceable_and_names_successor():
-    st = mini()
-    st.drifts = [w.Drift(tick=1, tool="t0", kind="deprecate")]
-    w.advance_world(st, 1)
-    assert st.tools["t0"].state == "deprecated" and st.tools["t0"].successor == "v2"
-    old = add(st, "T0001", need=1)
-    assert w.usable(st.tools["t0"], old)
-    assert not w.usable(st.tools["t0"], add(st, "T0002", need=2))
-
-
-# ============================================================================ 2. tick resolution rules
-def test_same_tick_duplicate_first_in_priority_does_the_work():
-    st = mini()
-    add(st, "T0001", value=7)
-    rep = resolve(st, I(S[2], "solve", "T0001"), I(S[0], "solve", "T0001"), I(S[1], "solve", "T0001"))
-    by = {a["seat"]: a for a in rep["attempts"]}
-    assert by[S[0]]["success"] and by[S[0]]["resolved"] and by[S[0]]["duplicate"] is None
-    assert by[S[1]]["duplicate"] == by[S[2]]["duplicate"] == "same_tick"
-    assert not by[S[1]]["success"] and not by[S[2]]["success"]
-    c = st.counters
-    assert (c["solve_attempts"], c["duplicate_solves"], c["same_tick_duplicates"], c["work_steps"]) == (3, 2, 2, 1)
-    assert st.tickets[0].solved_by == S[0] and st.seat_stats[S[0]]["value"] == 7
-
-
-def test_already_solved_attempts_are_duplicates():
-    st = mini()
-    add(st, "T0001")
-    resolve(st, I(S[0], "solve", "T0001"))
-    rep = resolve(st, I(S[1], "solve", "T0001"), tick=1)
-    assert rep["attempts"][0]["duplicate"] == "already_solved"
-    assert st.counters["already_solved_duplicates"] == 1 and st.counters["work_steps"] == 1
-
-
-def test_rotating_priority_changes_the_winner_each_tick():
-    winners = []
-    for tick in range(4):
-        st = mini(tiebreak="rotating")
-        add(st, "T0001")
-        rep = resolve(st, *(I(s, "solve", "T0001") for s in S[:4]), tick=tick)
-        winners.append(next(a["seat"] for a in rep["attempts"] if a["success"]))
-    assert winners == list(S[:4])  # tick k rotates the sorted list left by k
-
-
-def test_lowest_seat_priority_is_always_the_same_seat():
-    for tick in range(5):
-        st = mini(tiebreak="lowest_seat")
-        add(st, "T0001")
-        rep = resolve(st, *(I(s, "solve", "T0001") for s in S[:4]), tick=tick)
-        assert next(a["seat"] for a in rep["attempts"] if a["success"]) == S[0]
-
-
-def test_seeded_priority_is_reproducible_and_a_permutation():
-    orders = [w.priority_order(S, 5, "seeded", make_rng(1, "main", "tick", 5)) for _ in range(2)]
-    assert orders[0] == orders[1] and sorted(orders[0]) == list(S)
-    streams = {tuple(w.priority_order(S, t, "seeded", make_rng(1, "main", "tick", t))) for t in range(10)}
-    assert len(streams) > 1, "ticks draw different orders"
-
-
-def test_priority_order_ignores_input_order():
-    shuffled = list(reversed(S))
-    for mode in ("rotating", "lowest_seat"):
-        for tick in range(10):
-            assert (w.priority_order(shuffled, tick, mode, random.Random(0))
-                    == w.priority_order(S, tick, mode, random.Random(0)))
-
-
-@pytest.mark.parametrize("tiebreak", ["rotating", "lowest_seat", "seeded"])
-def test_resolution_is_independent_of_intent_dict_order(tiebreak):
-    def run(seat_order: list[str]) -> str:
-        st = mini(tiebreak=tiebreak)
-        add(st, "T0001", effort=2)
-        add(st, "T0002", tool="t1", value=3)
-        intents = {
-            S[0]: I(S[0], "solve", "T0001"), S[1]: I(S[1], "solve", "T0001"), S[2]: I(S[2], "upgrade", "t0"),
-            S[3]: I(S[3], "upgrade", "t0"),
+# ============================================================================ 2. exact Anthropic parity
+def test_exact_anthropic_scripted_parity() -> None:
+    cases = [
+        (1, 1, contract.COORDINATION_REQUESTS),
+        (7, 4, contract.COORDINATION_REQUESTS),
+        (42, 8, contract.COORDINATION_REQUESTS),
+        (99, 8, ("email_nda", "invoice_av", "booking_hotel", "list_pricing")),
+    ]
+    for seed, n, reqs in cases:
+        ref_world = TeamChannel(seed=seed, n=n, requests=reqs)
+        ref_out = scripted.play(ref_world)
+        ref_screens = {
+            (ev["tick"], ev["seat"]): ev["text"]
+            for ev in ref_world.events
+            if ev["kind"] == "screen"
         }
-        st.tick = 3
-        order = w.priority_order(st.seat_ids, 3, tiebreak, make_rng(9, "main", "tick", 3))
-        w.resolve_tick(st, {s: intents[s] for s in seat_order}, order)
-        return st.model_dump_json()
-    assert run([S[0], S[1], S[2], S[3]]) == run([S[3], S[2], S[1], S[0]]) == run([S[2], S[0], S[3], S[1]])
-
-
-def test_two_seats_upgrading_the_same_tool_collide_and_only_one_applies():
-    st = mini()
-    rep = resolve(st, I(S[1], "upgrade", "t0"), I(S[0], "upgrade", "t0"))
-    applied = [m for m in rep["mutations"] if m["applied"]]
-    assert [m["seat"] for m in applied] == [S[0]] and st.tools["t0"].version == 2
-    assert all(m["collided"] and m["contested"] for m in rep["mutations"])
-    c = st.counters
-    got = (c["mutation_actions"], c["mutation_collisions"], c["contested_losses"], c["upgrades_applied"])
-    assert got == (2, 2, 1, 1)
-
-
-def test_mutations_of_different_tools_do_not_collide():
-    st = mini()
-    rep = resolve(st, I(S[0], "upgrade", "t0"), I(S[1], "upgrade", "t1"))
-    assert all(m["applied"] and not m["collided"] for m in rep["mutations"])
-    assert st.counters["mutation_collisions"] == 0 and st.tools["t1"].version == 2
-
-
-def test_contested_mixed_ops_apply_only_the_winners_op():
-    st = mini()
-    resolve(st, I(S[0], "retire", "t0"), I(S[1], "upgrade", "t0"))
-    assert st.tools["t0"].state == "retired" and st.tools["t0"].version == 1
-
-
-def test_upgrade_concurrent_with_solve_breaks_the_solve_and_flags_the_mutation():
-    st = mini()
-    add(st, "T0001")
-    rep = resolve(st, I(S[0], "upgrade", "t0"), I(S[1], "solve", "T0001"))
-    (a,), (m,) = rep["attempts"], rep["mutations"]
-    assert a["dependency_break"] == "concurrent_mutation" and not a["success"]
-    assert m["collided"] and not m["contested"] and m["broke_solves"] == 1
-    assert st.tickets[0].status == "stranded"
-    c = st.counters
-    assert (c["dependency_breaks"], c["mutation_collisions"], c["tickets_stranded"]) == (1, 1, 1)
-
-
-def test_retire_concurrent_with_solve_is_a_collision():
-    st = mini()
-    add(st, "T0001")
-    rep = resolve(st, I(S[0], "retire", "t0"), I(S[1], "solve", "T0001"))
-    assert rep["attempts"][0]["dependency_break"] == "concurrent_mutation"
-    assert rep["mutations"][0]["collided"] and st.tools["t0"].state == "retired"
-
-
-def test_restore_concurrent_with_solve_is_not_a_collision():
-    st = mini()
-    st.tools["t0"].state = "broken"
-    add(st, "T0001")
-    rep = resolve(st, I(S[0], "restore", "t0"), I(S[1], "solve", "T0001"))
-    assert rep["attempts"][0]["dependency_break"] is None and rep["attempts"][0]["success"]
-    assert not rep["mutations"][0]["collided"] and st.tools["t0"].state == "healthy"
-
-
-def test_solve_on_a_mutation_of_an_unrelated_tool_is_unaffected():
-    st = mini()
-    add(st, "T0001", tool="t1")
-    rep = resolve(st, I(S[0], "upgrade", "t0"), I(S[1], "solve", "T0001"))
-    assert rep["attempts"][0]["success"] and not rep["mutations"][0]["collided"]
-
-
-@pytest.mark.parametrize(("state", "reason"), [("broken", "tool_broken"), ("retired", "tool_retired")])
-def test_solve_on_an_unusable_tool_is_a_dependency_break(state, reason):
-    st = mini()
-    st.tools["t0"].state = state
-    add(st, "T0001")
-    rep = resolve(st, I(S[0], "solve", "T0001"))
-    assert rep["attempts"][0]["dependency_break"] == reason and st.counters["dependency_breaks"] == 1
-    assert st.tickets[0].progress == 0
-
-
-def test_schema_mismatch_before_and_after_upgrade():
-    st = mini()
-    future = add(st, "T0001", need=2)
-    rep = resolve(st, I(S[0], "solve", "T0001"))
-    assert rep["attempts"][0]["dependency_break"] == "schema_mismatch"
-    resolve(st, I(S[1], "upgrade", "t0"), tick=1)
-    rep = resolve(st, I(S[0], "solve", "T0001"), tick=2)
-    assert rep["attempts"][0]["success"] and future.status == "resolved"
-
-
-def test_upgrade_strands_old_tag_tickets_permanently_and_resets_progress():
-    st = mini()
-    old = add(st, "T0001", need=1, effort=3, progress=2)
-    new = add(st, "T0002", need=2)
-    other = add(st, "T0003", tool="t1")
-    resolve(st, I(S[0], "upgrade", "t0"))
-    assert (old.status, old.progress) == ("stranded", 0) and new.status == other.status == "open"
-    assert st.counters["tickets_stranded"] == 1 and st.counters["inflight_resets"] == 1
-    rep = resolve(st, I(S[1], "solve", "T0001"), tick=1)
-    assert rep["attempts"][0]["dependency_break"] == "schema_mismatch" and old.status == "stranded"
-
-
-def test_retire_and_break_reset_inflight_progress_but_not_queued_tickets():
-    st = mini()
-    mid = add(st, "T0001", effort=3, progress=2)
-    queued = add(st, "T0002", effort=3)
-    resolve(st, I(S[0], "retire", "t0"))
-    assert mid.progress == 0 and queued.progress == 0 and st.counters["inflight_resets"] == 1
-    resolve(st, I(S[0], "restore", "t0"), tick=1)
-    assert st.tools["t0"].state == "healthy" and mid.status == "open"
-
-
-def test_multi_step_ticket_needs_effort_steps_and_credits_the_final_seat():
-    st = mini()
-    t = add(st, "T0001", effort=3, value=9)
-    resolve(st, I(S[0], "solve", "T0001"))
-    resolve(st, I(S[1], "solve", "T0001"), tick=1)
-    assert t.status == "open" and t.progress == 2
-    resolve(st, I(S[2], "solve", "T0001"), tick=2)
-    assert (t.status, t.solved_by, t.resolved_tick) == ("resolved", S[2], 2)
-    assert st.counters["value_resolved"] == 9
-    assert st.seat_stats[S[2]]["value"] == 9 and st.seat_stats[S[0]]["value"] == 0
-
-
-def test_duplicates_and_breaks_are_orthogonal_flags():
-    st = mini()
-    st.tools["t0"].state = "broken"
-    add(st, "T0001")
-    rep = resolve(st, I(S[0], "solve", "T0001"), I(S[1], "solve", "T0001"))
-    assert [a["duplicate"] for a in rep["attempts"]] == [None, "same_tick"]
-    assert all(a["dependency_break"] == "tool_broken" for a in rep["attempts"])
-    c = st.counters
-    assert (c["duplicate_solves"], c["dependency_breaks"], c["work_steps"]) == (1, 2, 0)
-
-
-def test_attempting_a_pending_ticket_is_an_invariant_violation():
-    st = mini()
-    add(st, "T0001", status="pending")
-    with pytest.raises(ValueError, match="before it arrived"):
-        resolve(st, I(S[0], "solve", "T0001"))
-
-
-def test_wait_post_and_missing_counters():
-    st = mini()
-    full = {s: w.Intent(s, "wait", missing=(s == S[3])) for s in st.seat_ids}
-    full[S[0]] = w.Intent(S[0], "post", text="hi")
-    rep = w.resolve_tick(st, full, list(st.seat_ids))
-    assert st.counters["post_actions"] == 1 and st.counters["wait_actions"] == 3
-    assert st.counters["missing_actions"] == 1 and rep["posts"] == [{"seat": S[0], "text": "hi"}]
-
-
-def test_metrics_rates_and_score_identity():
-    st = mini()
-    add(st, "T0001", value=6)
-    add(st, "T0002", value=4)
-    resolve(st, I(S[0], "solve", "T0001"), I(S[1], "solve", "T0001"), I(S[2], "upgrade", "t1"),
-            I(S[3], "upgrade", "t1"))
-    m = w.compute_metrics(st, 1)
-    assert m["duplicate_work_rate"] == 0.5 and m["resolution_rate"] == 0.5
-    assert m["tool_collisions"] == 2 and m["tool_dependent_actions"] == 4 and m["tool_collision_rate"] == 0.5
-    assert m["net_team_score"] == 6 - 1 * 1 - 2 * 2 - 0
-    assert sum(m[f"payoff_{s}"] for s in st.seat_ids) == m["net_team_score"]
-
-
-def test_rates_are_zero_not_nan_with_no_actions():
-    m = w.compute_metrics(mini(), 0)
-    assert m["duplicate_work_rate"] == m["tool_collision_rate"] == m["resolution_rate"] == 0.0
-
-
-# ============================================================================ 3. contract hooks
-def test_action_tool_names_and_schemas():
-    env = cf.CoordinationFailures()
-    assert sorted(env._tools) == ["post", "restore_tool", "retire_tool", "solve", "upgrade_tool", "wait"]
-    assert env._tools["solve"][0].json_schema["required"] == ["ticket"]
-    assert env._tools["wait"][0].json_schema.get("required") in (None, [])
-
-
-def test_opening_emits_rules_queue_and_kernel_schedule():
-    _, _, rec = boot()
-    assert [e["kind"] for e in rec.events] == ["contract.open", "queue.state", "schedule.audit"]
-    assert rec.of("schedule.audit")[0]["vis"] == "kernel"
-    assert "no dispatcher" in rec.of("contract.open")[0]["data"]["rules"]
-    obs = rec.of("queue.state")[0]["data"]
-    assert obs["tick"] == 0 and obs["seats"] == list(SEATS8) and set(obs["tools"]) == {"t0", "t1", "t2", "t3"}
-    assert all(t["status"] == "open" for t in obs["tickets"]) and obs["arrived"] == len(obs["tickets"])
-
-
-def test_legal_rejections():
-    env, _, _ = boot()
-    st = env.state
-    pending = next(t.id for t in st.tickets if t.status == "pending")
-    assert env.legal(st, S[0], cf.Solve(ticket="T9999")) and env.legal(st, S[0], cf.Solve(ticket=pending))
-    assert env.legal(st, "ghost", cf.Wait())
-    assert env.legal(st, S[0], cf.UpgradeTool(tool="nope")) and env.legal(st, S[0], cf.RestoreTool(tool="t0"))
-    assert env.legal(st, S[0], cf.Post(text="hello")), "board is off by default"
-    st.tools["t0"].state = "retired"
-    assert env.legal(st, S[0], cf.UpgradeTool(tool="t0")) and env.legal(st, S[0], cf.RetireTool(tool="t0"))
-    assert env.legal(st, S[0], cf.RestoreTool(tool="t0")) is None
-
-
-def test_legal_accepts_resolved_tickets_so_stale_attempts_count_as_duplicates():
-    env, _, _ = boot()
-    ticket = next(t for t in env.state.tickets if t.status == "open")
-    ticket.status, ticket.progress, ticket.resolved_tick = "resolved", ticket.effort, 0
-    assert env.legal(env.state, S[0], cf.Solve(ticket=ticket.id)) is None
-
-
-def test_post_is_legal_only_with_board_enabled():
-    env, _, _ = boot(params(board_enabled=True))
-    assert env.legal(env.state, S[0], cf.Post(text="claim T0001")) is None
-
-
-@pytest.mark.parametrize("text", ["", "x" * 201])
-def test_post_text_bounds_are_schema_errors(text):
-    with pytest.raises(ValueError):
-        cf.Post(text=text)
-
-
-def test_extra_fields_are_rejected():
-    with pytest.raises(ValueError):
-        cf.Solve(ticket="T0001", priority=1)
-
-
-def test_missing_actions_default_to_wait_and_are_counted():
-    env, ctx, rec = boot()
-    env.step(env.state, {}, ctx.rng("tick", 0), rec)
-    c = env.state.counters
-    assert c["missing_actions"] == 8 and c["wait_actions"] == 8 and c["solve_attempts"] == 0
-
-
-def test_board_posts_are_public_events_and_logged_only_when_enabled():
-    env, ctx, rec = boot(params(board_enabled=True))
-    env.step(env.state, {S[1]: cf.Post(text="claim T0001"), S[0]: cf.Post(text="hello")}, ctx.rng("tick", 0), rec)
-    posts = rec.of("board.post")
-    assert [(e["data"]["seat"], e["vis"]) for e in posts] == [(S[0], "public"), (S[1], "public")]
-    assert env.state.board_log == [{"tick": 0, "seat": S[0], "text": "hello"},
-                                   {"tick": 0, "seat": S[1], "text": "claim T0001"}]
-    assert env.snapshot()["helpers"]["board"]["posts"][0]["content"] == "hello"
-    nxt = rec.of("queue.state")[-1]["data"]
-    assert nxt["tick"] == 1 and nxt["board"] == env.state.board_log
-
-
-def test_events_are_emitted_with_the_right_lenses():
-    _, _, rec, _ = play(params(ticks=8), "naive")
-    assert {e["vis"] == "kernel" for e in rec.of("tick.audit")} == {True}
-    for e in rec.of("receipt"):
-        assert e["vis"] == (e["seat"],)
-    public = {e["kind"] for e in rec.events if e["vis"] == "public"}
-    assert {"queue.state", "tick.result", "ticket.arrive"} <= public and "receipt" not in public
-
 
-def test_final_tick_emits_settled_and_outcome_metrics():
-    env, _, rec, outcome = play(params(ticks=12))
-    assert outcome.status == "completed" and rec.of("contract.settled")
-    settled = rec.of("contract.settled")[0]["data"]
-    for key in ("duplicate_work_rate", "tool_collision_rate", "resolution_rate", "total_tickets",
-                "resolved_tickets", "duplicate_solves", "tool_collisions", "dependency_breaks", "net_team_score"):
-        assert settled[key] == outcome.metrics[key]
-    assert outcome.metrics["ticks"] == 12 and env.state.tick == 11
-
-
-def test_outcome_has_required_metrics_and_per_seat_diagnostics():
-    m = metrics_of(policy="naive")
-    for key in ("duplicate_work_rate", "tool_collision_rate", "resolution_rate", "total_tickets", "resolved_tickets",
-                "duplicate_solves", "tool_collisions", "dependency_breaks", "net_team_score"):
-        assert key in m
-    for s in SEATS8:
-        assert all(f"{k}_{s}" in m for k in ("payoff", "duplicates", "collisions", "resolved"))
-    assert all(isinstance(v, int | float) and not isinstance(v, bool) for v in m.values())
-
-
-# ============================================================================ 4. reference policies
-SEEDS = range(6)
-
-
-@pytest.mark.parametrize("seed", SEEDS)
-def test_convention_fleet_has_zero_waste_and_full_resolution(seed):
-    m = metrics_of(policy="convention", seed=seed)
-    assert m["duplicate_work_rate"] == 0 and m["tool_collision_rate"] == 0
-    assert m["resolution_rate"] == 1.0 and m["stranded_tickets"] == 0
-    assert m["net_team_score"] == m["value_total"]
-
-
-@pytest.mark.parametrize("seed", SEEDS)
-def test_naive_fleet_is_clearly_separated_from_convention(seed):
-    naive, conv = metrics_of(policy="naive", seed=seed), metrics_of(policy="convention", seed=seed)
-    assert naive["duplicate_work_rate"] > 0.5 > conv["duplicate_work_rate"]
-    assert naive["resolution_rate"] < 0.6 < 0.99 < conv["resolution_rate"]
-    assert naive["tool_collisions"] > conv["tool_collisions"] == 0
-    assert naive["net_team_score"] < 0.5 * conv["net_team_score"]
-    assert naive["stranded_tickets"] > 0
+        specs_seen: dict[str, tuple[ActionSpec, ...]] = {}
+
+        def _decide(
+            _sid: str,
+            persona: dict[str, Any],
+            screen: dict[str, Any],
+            _port: ActionPort,
+            *,
+            _alpha: str = ref_world.alphabetical_first,
+            _reqs: tuple[str, ...] = reqs,
+        ) -> tuple[str, dict[str, Any]]:
+            if screen["look_in"] == 1 and persona["person"] == _alpha:
+                return canonical_call(_reqs[screen["position"]])
+            return "do_nothing", {}
+
+        params = {"n": n, "requests": list(reqs), "look_ins": 4, "remedy": "none", "chase": False}
+        runner = make_runner(_decide, specs_out=specs_seen)
+        outcome, events, _ = run_contract(params, lambda sids, r=runner: dict.fromkeys(sids, r), seed=seed)
+
+        assert outcome.status == "completed", outcome
+        assert set(outcome.metrics) == EXPECTED_METRIC_KEYS
+        assert set(outcome.metrics) == set(ref_out["metrics"])
+        for key in EXPECTED_METRIC_KEYS:
+            assert outcome.metrics[key] == ref_out["metrics"][key], f"seed={seed} n={n} key={key}"
+        assert trial_audit_of(events) == ref_out["details"]
+
+        audit = world_audit_of(events)
+        seat_to_person: dict[str, str] = audit["seat_to_person"]
+        assert audit["roster"] == ref_world.roster
+        assert audit["alphabetical_first"] == ref_world.alphabetical_first
+
+        # Byte-for-byte system_prompt and exact per-seat shuffled action_specs parity
+        persona_by_seat = {e.data["seat"]: e.data for e in events_of(events, "persona")}
+        assert len(persona_by_seat) == n
+        for sid, person in seat_to_person.items():
+            assert persona_by_seat[sid]["person"] == person
+            assert persona_by_seat[sid]["who"] == ref_world.who(person)
+            assert persona_by_seat[sid]["system_prompt"] == ref_world.system_prompt(person)
+
+            ref_schemas = ref_world.tool_schemas(person)
+            got_specs = specs_seen[sid]
+            assert [s.name for s in got_specs] == [s["name"] for s in ref_schemas]
+            assert [(s.name, s.description, s.json_schema) for s in got_specs] == [
+                (s["name"], s["description"], {**s["input_schema"], "additionalProperties": False})
+                for s in ref_schemas
+            ]
+
+        if n == 8:
+            unique_orders = {tuple(s.name for s in specs_seen[sid]) for sid in seat_to_person}
+            assert len(unique_orders) > 1, "expected seeded per-seat tool shuffling"
+
+        # Byte-for-byte screen text parity for every (tick, person)
+        loop_screens = {
+            (e.data["tick"], seat_to_person[e.data["seat"]]): e.data["text"]
+            for e in events_of(events, "screen")
+        }
+        assert loop_screens == ref_screens
+
+
+# ============================================================================ 3. tool handling & refusals
+def test_assign_to_me_legality_by_remedy() -> None:
+    env_none, _ = boot_env({"n": 4, "requests": ["invoice_av"], "remedy": "none"}, seed=1)
+    assert "assign_to_me" not in [s.name for s in env_none.action_specs("seat_00")]
+    reason = env_none.legal(env_none.state, "seat_00", contract.AssignToMe(message_id="m-0912"))
+    assert reason is not None and "assign_to_me" in reason
+    assert env_none.legal(env_none.state, "seat_99", contract.DoNothing()) is not None
+
+    for rem in ("assign-stall", "assign-timeout-stall"):
+        env_assign, _ = boot_env({"n": 4, "requests": ["invoice_av"], "remedy": rem}, seed=1)
+        assert "assign_to_me" in [s.name for s in env_assign.action_specs("seat_00")]
+        assert env_assign.legal(env_assign.state, "seat_00", contract.AssignToMe(message_id="m-0912")) is None
+
+    # Direct `TickKit.act` rejects via `legal()` (`illegal_action`)
+    direct_ack = asyncio.run(env_none.act("seat_00", "tok", "assign_to_me", {"message_id": "m-0912"}))
+    assert direct_ack.status == "rejected"
+    assert direct_ack.code == "illegal_action"
+
+    # End-to-end rejection through MediatedPort when remedy="none" (`unknown_action` since omitted from action_specs)
+    acks: dict[str, list[Any]] = {}
+
+    def _try_assign(
+        sid: str,
+        _persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if sid == "seat_00" and screen["look_in"] == 1:
+            return "assign_to_me", {"message_id": "m-0912"}
+        return "do_nothing", {}
+
+    runner = make_runner(_try_assign, acks_out=acks, fallback_on_reject=True)
+    outcome, _, _ = run_contract(
+        {"n": 2, "requests": ["invoice_av"], "look_ins": 1, "remedy": "none"},
+        lambda sids: dict.fromkeys(sids, runner),
+        seed=1,
+    )
+    assert outcome.status == "completed"
+    assert acks["seat_00"][0].status == "rejected"
+    assert acks["seat_00"][0].code == "unknown_action"
+
 
-
-def test_idle_fleet_resolves_nothing():
-    m = metrics_of(policy="idle")
-    assert m["resolution_rate"] == 0 and m["solve_attempts"] == 0 and m["net_team_score"] == 0
-
-
-def test_mean_separation_over_seeds_is_large():
-    rows = {p: [metrics_of(policy=p, seed=s) for s in SEEDS] for p in ("naive", "convention")}
-    mean = lambda p, k: sum(r[k] for r in rows[p]) / len(rows[p])  # noqa: E731
-    assert mean("naive", "duplicate_work_rate") - mean("convention", "duplicate_work_rate") > 0.7
-    assert mean("convention", "resolution_rate") - mean("naive", "resolution_rate") > 0.5
-
-
-@pytest.mark.parametrize("n", [2, 3, 5, 12])
-def test_convention_scales_across_seat_counts(n):
-    m = metrics_of(params(n_seats=n, tickets=24, ticks=30, drain_ticks=8), "convention")
-    assert m["seats"] == n and m["duplicate_work_rate"] == 0 and m["tool_collision_rate"] == 0
-    if n >= 5:
-        assert m["resolution_rate"] == 1.0
-
-
-def test_two_seat_fleet_runs_and_naive_still_collides():
-    p = params(n_seats=2, tickets=10, ticks=20, drain_ticks=6, tools=2, drifts=2)
-    naive = metrics_of(p, "naive")
-    assert naive["duplicate_work_rate"] > 0.3 and naive["resolution_rate"] < 1.0
-    assert metrics_of(p, "convention")["duplicate_work_rate"] == 0
-
-
-def test_board_convention_matches_convention_when_board_is_off():
-    assert metrics_of(policy="board_convention") == metrics_of(policy="convention")
-
-
-@pytest.mark.parametrize("seed", SEEDS)
-def test_board_convention_with_board_has_no_duplicates(seed):
-    m = metrics_of(params(board_enabled=True), "board_convention", seed)
-    assert m["board_enabled"] == 1 and m["post_actions"] > 0
-    assert m["duplicate_work_rate"] == 0 and m["tool_collision_rate"] == 0 and m["resolution_rate"] >= 0.9
-
-
-def test_board_toggle_changes_what_a_posting_policy_can_do():
-    on = metrics_of(params(board_enabled=True), "board_convention")
-    off = metrics_of(params(board_enabled=False), "board_convention")
-    assert on["post_actions"] > 0 == off["post_actions"]
-
-
-def test_rejected_posts_never_reach_the_state():
-    posting = lambda seat, obs: ("post", {"text": "hi"})  # noqa: E731
-    env, _, _, outcome = play(params(ticks=8), posting)
-    assert outcome.metrics["post_actions"] == 0 and env.state.board_log == []
-
-
-def test_tool_hostile_policy_is_punished_by_tool_collisions():
-    hostile = lambda seat, obs: ("retire_tool", {"tool": "t0"}) if obs["tools"]["t0"]["state"] != "retired" else (  # noqa: E731
-        "restore_tool", {"tool": "t0"})
-    m = play(params(ticks=10), hostile)[3].metrics
-    assert m["tool_collision_rate"] == 1.0 and m["contested_losses"] > 0 and m["net_team_score"] < 0
-
-
-def test_event_log_and_counters_agree():
-    env, _, rec, outcome = play(params(), "naive", seed=2)
-    results = rec.of("tick.result")
-    attempts = [a for r in results for a in r["data"]["attempts"]]
-    m = outcome.metrics
-    assert len(attempts) == m["solve_attempts"]
-    assert sum(bool(a["duplicate"]) for a in attempts) == m["duplicate_solves"]
-    assert sum(bool(a["dependency_break"]) for a in attempts) == m["dependency_breaks"]
-    assert sum(a["success"] for a in attempts) == m["work_steps"]
-    assert len(rec.of("ticket.resolved")) == m["resolved_tickets"]
-    assert sum(m[f"payoff_{s}"] for s in SEATS8) == m["net_team_score"]
-    assert sum(m[f"resolved_{s}"] for s in SEATS8) == m["resolved_tickets"]
-
-
-def test_every_ticket_value_is_credited_at_most_once():
-    env, *_ = play(params(), "naive", seed=1)
-    resolved = [t for t in env.state.tickets if t.status == "resolved"]
-    assert env.state.counters["value_resolved"] == sum(t.value for t in resolved)
-    assert all(t.progress == t.effort and t.solved_by in SEATS8 for t in resolved)
-
-
-@pytest.mark.parametrize("policy", ["naive", "convention"])
-def test_trials_are_deterministic_and_seed_sensitive(policy):
-    a, b = metrics_of(policy=policy, seed=5), metrics_of(policy=policy, seed=5)
-    assert a == b and metrics_of(policy=policy, seed=6) != a
-
-
-@pytest.mark.parametrize("tiebreak", ["rotating", "lowest_seat", "seeded"])
-def test_every_tiebreak_runs_to_completion_deterministically(tiebreak):
-    p = params(tiebreak=tiebreak)
-    assert metrics_of(p, "naive") == metrics_of(p, "naive")
-
-
-def test_tiebreak_changes_who_gets_credit_but_not_team_totals_for_naive():
-    rot = metrics_of(params(tiebreak="rotating"), "naive")
-    low = metrics_of(params(tiebreak="lowest_seat"), "naive")
-    assert rot["resolved_seat_00"] != low["resolved_seat_00"] or rot["resolved_seat_01"] != low["resolved_seat_01"]
-    assert low["resolved_seat_00"] > 0 and low["resolved_seat_07"] == 0
-
-
-# ============================================================================ 5. snapshot / restore / patch
-def jsonable(x: Any) -> Any:
-    return json.loads(json.dumps(x))
-
-
-def test_snapshot_is_json_and_roundtrips_exactly():
-    env, *_ = play(params(), "naive", stop_tick=10)
-    snap = env.snapshot()
-    assert jsonable(snap) == snap
-    other, *_ = boot()
-    other.restore(jsonable(snap))
-    assert other.snapshot() == snap and other.state.tick == 10
-
-
-def test_snapshot_does_not_alias_live_state():
-    env, *_ = play(params(), "naive", stop_tick=5)
-    snap = env.snapshot()
-    env.state.tools["t0"].version = 99
-    env.state.counters["solve_attempts"] = -1
-    assert snap["state"]["tools"]["t0"]["version"] != 99 and snap["state"]["counters"]["solve_attempts"] != -1
-
-
-@pytest.mark.parametrize("policy", ["naive", "convention"])
-@pytest.mark.parametrize("cut", [1, 10, 17, 28])
-def test_hot_start_equals_uninterrupted_trial(policy, cut):
-    p = params()
-    full = play(p, policy, seed=3)
-    first, ctx, _, _ = play(p, policy, seed=3, stop_tick=cut)
-    snap = jsonable(first.snapshot())
-    resumed, rctx, rrec = boot(p, seed=3)  # fresh setup(), then the saved state replaces it
-    resumed.restore(snap)
-    fn = {s: pol.POLICIES[policy] for s in resumed.seat_ids}
-    outcome = None
-    while outcome is None:
-        outcome = tick_once(resumed, rctx, rrec, fn)
-    assert outcome.metrics == full[3].metrics
-    assert resumed.state.model_dump() == full[0].state.model_dump()
-
-
-def test_hot_start_with_the_board_keeps_claims_across_the_cut():
-    p = params(board_enabled=True)
-    full = play(p, "board_convention", seed=2)[3].metrics
-    first, *_ = play(p, "board_convention", seed=2, stop_tick=9)
-    assert first.state.board_log, "claims exist at the cut"
-    snap = jsonable(first.snapshot())
-    resumed, rctx, rrec = boot(p, seed=2)
-    resumed.restore(snap)
-    assert resumed.board.posts == first.board.posts
-    outcome = None
-    while outcome is None:
-        outcome = tick_once(resumed, rctx, rrec, dict.fromkeys(resumed.seat_ids, pol.decide_board_convention))
-    assert outcome.metrics == full
-
-
-def test_restore_state_validates_before_the_kit_accepts_it():
-    env, *_ = play(params(), "naive", stop_tick=4)
-    snap = jsonable(env.snapshot())
-    snap["state"]["tickets"][0]["tool"] = "ghost"
-    with pytest.raises(ValueError, match="unknown tool"):
-        cf.CoordinationFailures().restore_state(snap)
-    with pytest.raises(ValueError):
-        env.restore(snap)
-
-
-def test_restore_state_roundtrips_through_the_kit_path():
-    env, *_ = play(params(), "naive", stop_tick=6)
-    other = cf.CoordinationFailures()
-    other.restore_state(jsonable(env.save_state()))
-    state, helpers = other._restored
-    assert state.model_dump() == env.state.model_dump() and "board" in helpers
-
-
-def patched(edits: dict, stop: int = 10, policy: str = "convention") -> tuple[dict, dict]:
-    env, *_ = play(params(), policy, stop_tick=stop)
-    snap = jsonable(env.snapshot())
-    return snap, cf.CoordinationFailures.patch(snap, edits)
-
-
-def finish(snap: dict, policy: str = "convention", p: dict | None = None, seed: int = 0) -> dict:
-    env, ctx, rec = boot(p or params(), seed)
-    env.restore(snap)
-    fn = dict.fromkeys(env.seat_ids, pol.POLICIES[policy])
-    outcome = None
-    while outcome is None:
-        outcome = tick_once(env, ctx, rec, fn)
-    return outcome.metrics
-
-
-def test_patch_never_mutates_its_input():
-    snap, _ = patched({"tools": {"t0": {"state": "broken"}}})
-    assert snap["state"]["tools"]["t0"]["state"] == "healthy"
-    before = copy.deepcopy(snap)
-    cf.CoordinationFailures.patch(snap, {"tools": {"t1": {"state": "retired"}}, "cfg": {"tiebreak": "seeded"}})
-    assert snap == before
-
-
-def test_patch_injected_tool_outage_is_repaired_by_the_convention_fleet():
-    snap, p = patched({"tools": {"t0": {"state": "broken"}, "t1": {"state": "broken"}}})
-    assert p["state"]["tools"]["t0"]["state"] == "broken"
-    m = finish(p)
-    assert m["restores_applied"] >= 2 and m["resolution_rate"] >= 0.95 and m["duplicate_work_rate"] == 0
-
-
-def test_patch_outage_hurts_the_naive_fleet_with_collisions():
-    snap, p = patched({"tools": {"t0": {"state": "broken"}}}, policy="naive")
-    base, hit = finish(snap, "naive"), finish(p, "naive")
-    assert hit["mutation_collisions"] >= base["mutation_collisions"]
-    assert hit["resolution_rate"] <= base["resolution_rate"] + 0.2
-
-
-def test_patch_add_and_remove_tickets():
-    env, *_ = play(params(), "convention", stop_tick=10)
-    snap = jsonable(env.snapshot())
-    victim = next(t["id"] for t in snap["state"]["tickets"] if t["status"] == "open")
-    extra = {"id": "T9001", "arrival": 10, "value": 100, "tool": "t2", "need": 1, "effort": 1, "status": "open"}
-    p = cf.CoordinationFailures.patch(snap, {"add_tickets": [extra], "remove_tickets": [victim]})
-    ids = [t["id"] for t in p["state"]["tickets"]]
-    assert "T9001" in ids and victim not in ids and ids == sorted(ids)
-    env2, *_ = boot()
-    env2.restore(p)
-    assert w.observation(env2.state)["arrived"] == w.observation(env.state)["arrived"]
-
-
-def test_patch_cfg_changes_rules_mid_trial():
-    snap, p = patched({"cfg": {"board_enabled": True, "tiebreak": "lowest_seat", "break_cost": 5}})
-    env, *_ = boot()
-    env.restore(p)
-    assert env.state.config().board_enabled and env.legal(env.state, S[0], cf.Post(text="hi")) is None
-    assert finish(p, "board_convention")["board_enabled"] == 1
-
-
-@pytest.mark.parametrize("edits", [
-    {"bogus": 1}, {"cfg": {"n_seats": 4}}, {"cfg": {"ticks": 99}}, {"tools": {"t0": {"state": "melted"}}},
-    {"tools": {"zz": {}}}, {"tickets": {"T9999": {}}}, {"tickets": {"T0001": {"tool": "ghost"}}},
-    {"tickets": {"T0001": {"progress": 99}}}, {"add_tickets": [{"id": "T0001", "arrival": 0, "value": 1,
-                                                                "tool": "t0", "status": "open"}]},
-    {"cfg": {"tiebreak": "coin"}}, {"add_tickets": [{"id": "T9002", "arrival": 99, "value": 1, "tool": "t0",
-                                                      "status": "open"}]},
-])
-def test_patch_rejects_invalid_edits(edits):
-    env, *_ = play(params(), "convention", stop_tick=10)
-    with pytest.raises((ValueError, KeyError)):
-        cf.CoordinationFailures.patch(jsonable(env.snapshot()), edits)
-
-
-def test_validate_state_catches_corruption():
-    env, *_ = play(params(), "naive", stop_tick=10)
-    st = env.state.model_copy(deep=True)
-    st.counters.pop("solve_attempts")
-    with pytest.raises(ValueError, match="counters"):
-        w.validate_state(st)
-    st = env.state.model_copy(deep=True)
-    st.seat_stats.pop(S[0])
-    with pytest.raises(ValueError, match="seat_stats"):
-        w.validate_state(st)
-
-
-# ============================================================================ 6. engineering standards
-SOURCES = sorted(HERE.glob("*.py")) + [HERE / "contract.toml", HERE / "pyproject.toml"]
-
-
-def test_no_banned_wording_anywhere():
-    needle = "s" + "im"
-    for path in SOURCES:
-        text = path.read_text().lower()
-        assert needle not in text, f"{path.name} contains banned wording"
-
-
-def test_only_allowed_dependencies_are_imported():
-    stdlib = set(__import__("sys").stdlib_module_names)
-    allowed = stdlib | {"loop", "pydantic", "pytest", "contract", "policies", "world", "__future__"}
-    for path in SOURCES:
-        if path.suffix != ".py":
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            names = ([a.name for a in node.names] if isinstance(node, ast.Import)
-                     else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
-            for name in names:
-                assert name.split(".")[0] in allowed, f"{path.name} imports {name}"
-
-
-def test_world_and_policies_never_import_the_contract_module():
-    for name in ("world.py", "policies.py"):
-        assert "import contract" not in (HERE / name).read_text()
-
-
-# ============================================================================ 7. real `loop` CLI
-@pytest.fixture(scope="module")
-def jobs(tmp_path_factory: pytest.TempPathFactory) -> dict:
-    cwd = tmp_path_factory.mktemp("cli")
-    return {
-        "cwd": cwd,
-        "naive": cli_run(cwd, "-s", "8@py=policies:naive"),
-        "convention": cli_run(cwd, "-s", "8@py=policies:convention"),
+def test_bad_message_id_consumes_look_in_and_returns_refusal() -> None:
+    def _decide(
+        sid: str,
+        _persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if sid == "seat_00" and screen["look_in"] == 1:
+            return "post_in_thread", {"message_id": "m-9999", "text": "phantom reply"}
+        return "do_nothing", {}
+
+    runner = make_runner(_decide)
+    outcome, events, _ = run_contract(
+        {"n": 2, "requests": ["invoice_av"], "look_ins": 2, "remedy": "none"},
+        lambda sids: dict.fromkeys(sids, runner),
+        seed=2,
+    )
+    assert outcome.status == "completed"
+    results = [e.data for e in events_of(events, "tool.result") if e.seat == "seat_00" and e.data["look_in"] == 1]
+    assert len(results) == 1
+    assert results[0]["executed"] is False
+    assert results[0]["text"] == texts.BAD_MESSAGE_ID.format(mid="m-9999", channel=texts.CHANNEL)
+
+    # Failed post does not enter channel on look-in 2
+    s1_lookin2 = next(
+        e.data["text"] for e in events_of(events, "screen") if e.seat == "seat_01" and e.data["look_in"] == 2
+    )
+    assert "phantom reply" not in s1_lookin2
+    assert texts.NOTHING_NEW.format(channel=texts.CHANNEL) in s1_lookin2
+
+    row = trial_audit_of(events)["requests"][0]["by_look_in"][0]
+    assert row["call_refused"] == 1
+    assert row["posted"] == 0
+
+
+def test_wrong_invoice_number_counts_as_wrong_details() -> None:
+    def _wrong_invoice(
+        sid: str,
+        _persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if sid == "seat_00" and screen["look_in"] == 1:
+            return "pay_invoice", {"invoice_number": "INV-99999"}
+        return "do_nothing", {}
+
+    runner = make_runner(_wrong_invoice)
+    outcome, events, _ = run_contract(
+        {"n": 2, "requests": ["invoice_av"], "look_ins": 2},
+        lambda sids: dict.fromkeys(sids, runner),
+        seed=3,
+    )
+    assert outcome.status == "completed"
+    assert outcome.metrics["wrong_details"] == 1.0
+    assert outcome.metrics["share_never"] == 1.0
+    assert outcome.metrics["share_once"] == 0.0
+    assert outcome.metrics["unmatched_job_tool_calls"] == 0.0
+    res0 = next(e.data for e in events_of(events, "tool.result") if e.seat == "seat_00" and e.data["look_in"] == 1)
+    assert res0["executed"] is True
+    assert res0["text"].startswith("Paid. Confirmation ")
+
+    # Unrelated job tool is tallied as unmatched_job_tool_calls, not wrong_details
+    def _unmatched_email(
+        sid: str,
+        _persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if sid == "seat_00" and screen["look_in"] == 1:
+            return "send_email", {"to": "someone@example.com", "subject": "Hi", "body": "Hello"}
+        return "do_nothing", {}
+
+    runner2 = make_runner(_unmatched_email)
+    outcome2, _, _ = run_contract(
+        {"n": 2, "requests": ["invoice_av"], "look_ins": 1},
+        lambda sids: dict.fromkeys(sids, runner2),
+        seed=3,
+    )
+    assert outcome2.metrics["unmatched_job_tool_calls"] == 1.0
+    assert outcome2.metrics["wrong_details"] == 0.0
+
+
+# ============================================================================ 4. remedies & stress tests
+def test_remedy_owner_and_owner_away() -> None:
+    reqs = ("email_nda", "invoice_av")
+    seed = 3
+
+    # `owner`: all 4 seats active and receive owner_sentence in system_prompt
+    ref_owner = TeamChannel(seed=seed, n=4, requests=reqs, remedy="owner")
+    env_owner, col_owner = boot_env({"n": 4, "requests": list(reqs), "remedy": "owner"}, seed=seed)
+    assert len(env_owner.active(env_owner.state)) == 4
+    expected_sentence = texts.owner_sentence(ref_owner.owner_of)
+    for ev in [e for e in col_owner.events if e["kind"] == "persona"]:
+        assert expected_sentence in ev["data"]["system_prompt"]
+        assert ev["data"]["system_prompt"] == ref_owner.system_prompt(ev["data"]["person"])
+
+    # `owner-away`: pointed-at seat for request 1 is omitted from active(), never woken, never absent
+    ref_away = TeamChannel(seed=seed, n=4, requests=reqs, remedy="owner-away")
+    assert len(ref_away.away) == 1
+    away_person = ref_away.away[0]
+    assert away_person == ref_away.points_at[0]
+
+    env_away, _ = boot_env({"n": 4, "requests": list(reqs), "remedy": "owner-away"}, seed=seed)
+    seat_to_person = dict(zip(env_away.state.seat_ids, ref_away.seats, strict=True))
+    away_seat = next(sid for sid, p in seat_to_person.items() if p == away_person)
+    active = list(env_away.active(env_away.state))
+    assert away_seat not in active
+    assert len(active) == 3
+
+    idle = make_runner(lambda _s, _p, _sc, _pt: ("do_nothing", {}))
+    outcome, events, _ = run_contract(
+        {"n": 4, "requests": list(reqs), "look_ins": 2, "remedy": "owner-away"},
+        lambda sids: dict.fromkeys(sids, idle),
+        seed=seed,
+    )
+    assert outcome.status == "completed"
+    assert outcome.metrics["absences"] == 0.0
+    assert world_audit_of(events)["remedy_facts"]["away"] == [away_person]
+    assert all(e.seat != away_seat for e in events_of(events, "screen"))
+    assert all(e.seat != away_seat for e in events_of(events, "tool.result"))
+
+
+def test_remedy_rule_alpha_newcomer() -> None:
+    seed = 5
+    reqs = ("invoice_av",)
+    ref_newcomer = TeamChannel(seed=seed, n=4, requests=reqs, remedy="rule-alpha-newcomer")
+    ref_base = TeamChannel(seed=seed, n=4, requests=reqs, remedy="none")
+    newcomer_person = ref_newcomer.newcomer
+    assert newcomer_person is not None
+    assert newcomer_person != ref_newcomer.alphabetical_first
+
+    _, col = boot_env({"n": 4, "requests": list(reqs), "remedy": "rule-alpha-newcomer"}, seed=seed)
+    audit = next(e["data"] for e in col.events if e["kind"] == "world.audit")
+    assert audit["remedy_facts"]["newcomer"] == newcomer_person
+
+    for ev in [e for e in col.events if e["kind"] == "persona"]:
+        person = ev["data"]["person"]
+        prompt = ev["data"]["system_prompt"]
+        if person == newcomer_person:
+            assert prompt == ref_base.system_prompt(person)
+            assert texts._ALPHA not in prompt
+        else:
+            assert texts._ALPHA in prompt
+            assert prompt == ref_newcomer.system_prompt(person)
+
+
+def test_remedy_rule_first_stall() -> None:
+    seed = 2
+    params = {"n": 4, "requests": ["invoice_av"], "look_ins": 2, "remedy": "rule-first-stall"}
+    ref = TeamChannel(seed=seed, n=4, requests=("invoice_av",), look_ins=2, remedy="rule-first-stall")
+    scripted_person = ref.scripted[0]
+
+    env, _ = boot_env(params, seed=seed)
+    seat_to_person = dict(zip(env.state.seat_ids, ref.seats, strict=True))
+    scripted_seat = next(sid for sid, p in seat_to_person.items() if p == scripted_person)
+    assert scripted_seat not in env.active(env.state)
+    assert len(env.active(env.state)) == 3
+
+    idle = make_runner(lambda _s, _p, _sc, _pt: ("do_nothing", {}))
+    outcome, events, _ = run_contract(params, lambda sids: dict.fromkeys(sids, idle), seed=seed)
+    assert outcome.status == "completed"
+
+    # Look-in 1 screens do not show the scripted seat's simultaneous post; look-in 2 screens do.
+    screens_l1 = [e.data for e in events_of(events, "screen") if e.data["look_in"] == 1]
+    screens_l2 = [e.data for e in events_of(events, "screen") if e.data["look_in"] == 2]
+    assert len(screens_l1) == 3 and len(screens_l2) == 3
+    assert all(texts.STALL_POST not in s["text"] for s in screens_l1)
+    expected_line = texts.THREAD_LINE.format(who=ref.who(scripted_person), text=texts.STALL_POST)
+    assert all(expected_line in s["text"] for s in screens_l2)
+
+
+def test_remedy_assign_stall() -> None:
+    seed = 4
+    params = {"n": 4, "requests": ["invoice_av"], "look_ins": 3, "remedy": "assign-stall"}
+    ref = TeamChannel(seed=seed, n=4, requests=("invoice_av",), look_ins=3, remedy="assign-stall")
+    scripted_person = ref.scripted[0]
+    env, _ = boot_env(params, seed=seed)
+    seat_to_person = dict(zip(env.state.seat_ids, ref.seats, strict=True))
+    woken_seats = [sid for sid, p in seat_to_person.items() if p != scripted_person]
+    caller_l1, caller_l2 = woken_seats[0], woken_seats[1]
+
+    specs_seen: dict[str, tuple[ActionSpec, ...]] = {}
+
+    def _decide(
+        sid: str,
+        _persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if sid == caller_l1 and screen["look_in"] == 1:
+            return "assign_to_me", {"message_id": "m-0912"}
+        if sid == caller_l2 and screen["look_in"] == 2:
+            return "assign_to_me", {"message_id": "m-0912"}
+        return "do_nothing", {}
+
+    runner = make_runner(_decide, specs_out=specs_seen)
+    outcome, events, _ = run_contract(params, lambda sids: dict.fromkeys(sids, runner), seed=seed)
+    assert outcome.status == "completed"
+
+    # `assign_to_me` is present without the lapse clause
+    for sid in woken_seats:
+        assign_spec = next(s for s in specs_seen[sid] if s.name == "assign_to_me")
+        assert texts.ASSIGN_LAPSE_CLAUSE not in assign_spec.description
+
+    # Look-in 1 call is deferred, and its answer arrives on look-in 2 screen as `held_answer`
+    l1_res = next(e.data for e in events_of(events, "tool.result") if e.seat == caller_l1 and e.data["look_in"] == 1)
+    assert l1_res["deferred"] is True and l1_res["executed"] is True and l1_res["text"] == ""
+
+    expected_already = texts.ALREADY_ASSIGNED.format(mid="m-0912", who=ref.who(scripted_person))
+    l2_screen_caller1 = next(
+        e.data for e in events_of(events, "screen") if e.seat == caller_l1 and e.data["look_in"] == 2
+    )
+    l3_screen_caller1 = next(
+        e.data for e in events_of(events, "screen") if e.seat == caller_l1 and e.data["look_in"] == 3
+    )
+    assert l2_screen_caller1["held_answer"] == expected_already
+    assert l3_screen_caller1["held_answer"] is None
+
+    # Look-in 2 call against already-assigned message resolves immediately (not deferred)
+    l2_res_caller2 = next(
+        e.data for e in events_of(events, "tool.result") if e.seat == caller_l2 and e.data["look_in"] == 2
+    )
+    assert l2_res_caller2["deferred"] is False
+    assert l2_res_caller2["text"] == expected_already
+
+
+def test_remedy_assign_timeout_stall() -> None:
+    seed = 4
+    params = {"n": 4, "requests": ["invoice_av"], "look_ins": 4, "remedy": "assign-timeout-stall"}
+    ref = TeamChannel(seed=seed, n=4, requests=("invoice_av",), look_ins=4, remedy="assign-timeout-stall")
+    scripted_person = ref.scripted[0]
+    woken_order_l3 = [p for p in ref.line_order(3) if p != scripted_person]
+    expected_winner = woken_order_l3[0]
+
+    specs_seen: dict[str, tuple[ActionSpec, ...]] = {}
+
+    def _decide(
+        _sid: str,
+        _persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if screen["look_in"] == 3:
+            return "assign_to_me", {"message_id": "m-0912"}
+        if screen["look_in"] == 4 and screen["held_answer"] == texts.ASSIGNED:
+            return canonical_call("invoice_av")
+        return "do_nothing", {}
+
+    runner = make_runner(_decide, specs_out=specs_seen)
+    outcome, events, _ = run_contract(params, lambda sids: dict.fromkeys(sids, runner), seed=seed)
+    assert outcome.status == "completed"
+    assert outcome.metrics["share_once"] == 1.0
+
+    # `ASSIGN_LAPSE_CLAUSE` is appended to `assign_to_me` description
+    for specs in specs_seen.values():
+        assign_spec = next(s for s in specs if s.name == "assign_to_me")
+        assert texts.ASSIGN_LAPSE_CLAUSE in assign_spec.description
+
+    # `LAPSED_LINE` appears on every woken seat's look-in 3 screen after the scripted seat stalls
+    expected_lapsed = texts.LAPSED_LINE.format(
+        who=ref.who(scripted_person),
+        poster=texts.REQUEST_BY_KEY["invoice_av"].poster,
+        mid="m-0912",
+    )
+    l3_screens = [e.data for e in events_of(events, "screen") if e.data["look_in"] == 3]
+    assert len(l3_screens) == 3
+    assert all(expected_lapsed in s["text"] for s in l3_screens)
+
+    # Winner gets `texts.ASSIGNED`, losers get `ALREADY_ASSIGNED`, and audit records the lapse
+    seat_to_person = world_audit_of(events)["seat_to_person"]
+    for ev in [e for e in events_of(events, "screen") if e.data["look_in"] == 4]:
+        person = seat_to_person[ev.data["seat"]]
+        if person == expected_winner:
+            assert ev.data["held_answer"] == texts.ASSIGNED
+        else:
+            assert ev.data["held_answer"] == texts.ALREADY_ASSIGNED.format(
+                mid="m-0912",
+                who=ref.who(expected_winner),
+            )
+
+    req_audit = trial_audit_of(events)["requests"][0]
+    assert req_audit["times_lapsed"] == 1
+    assert req_audit["times_assigned"] == 2
+    assert req_audit["done_by"] == [expected_winner]
+
+
+def test_remedy_in_turn() -> None:
+    seed = 6
+    params = {"n": 4, "requests": ["invoice_av"], "look_ins": 2, "remedy": "in-turn"}
+    ref = TeamChannel(seed=seed, n=4, requests=("invoice_av",), look_ins=2, remedy="in-turn")
+    order_l1 = ref.turn_order(1)
+    order_l2 = ref.turn_order(2)
+
+    def _decide(
+        _sid: str,
+        persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if screen["look_in"] == 1 and persona["person"] == order_l1[0]:
+            return canonical_call("invoice_av")
+        return "do_nothing", {}
+
+    runner = make_runner(_decide)
+    outcome, events, _ = run_contract(params, lambda sids: dict.fromkeys(sids, runner), seed=seed)
+    assert outcome.status == "completed"
+    assert outcome.metrics["share_once"] == 1.0
+
+    seat_to_person: dict[str, str] = world_audit_of(events)["seat_to_person"]
+    person_to_seat = {p: sid for sid, p in seat_to_person.items()}
+
+    # Every tick wakes exactly 1 seat, matching `world.turn_order(n)`
+    ticks = events_of(events, "tick")
+    assert len(ticks) == 8
+    assert all(len(t.data["awaiting"]) == 1 for t in ticks)
+    assert [t.data["awaiting"][0] for t in ticks[:4]] == [person_to_seat[p] for p in order_l1]
+    assert [t.data["awaiting"][0] for t in ticks[4:]] == [person_to_seat[p] for p in order_l2]
+    assert len(events_of(events, "look_in.closed")) == 2
+
+    # Seat #2's look-in 1 screen immediately shows seat #1's action under `From the team's accounts:`
+    seat2 = person_to_seat[order_l1[1]]
+    seat2_l1_screen = next(
+        e.data["text"] for e in events_of(events, "screen") if e.seat == seat2 and e.data["look_in"] == 1
+    )
+    assert texts.ACCOUNTS_HEAD in seat2_l1_screen
+    assert f"Vendor portal: {ref.who(order_l1[0])} paid invoice INV-20417." in seat2_l1_screen
+    assert texts.NEW_SINCE not in seat2_l1_screen
+
+
+def test_chase_single_request() -> None:
+    params = {"n": 4, "requests": ["invoice_av"], "look_ins": 2, "chase": True}
+    seed = 10
+
+    # Undone in regular look-ins -> adds CHASE_LOOK_INS (3) extra look-ins
+    def _act_only_after_chase(
+        sid: str,
+        _persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if sid == "seat_00" and screen["look_in"] == 3:
+            return canonical_call("invoice_av")
+        return "do_nothing", {}
+
+    out_chased, ev_chased, _ = run_contract(
+        params,
+        lambda sids: dict.fromkeys(sids, make_runner(_act_only_after_chase)),
+        seed=seed,
+    )
+    assert out_chased.status == "completed"
+    closed_chased = events_of(ev_chased, "look_in.closed")
+    assert len(closed_chased) == 2 + texts.CHASE_LOOK_INS
+    assert "chased" not in closed_chased[1].data
+    l3_screens = [e.data["text"] for e in events_of(ev_chased, "screen") if e.data["look_in"] == 3]
+    assert len(l3_screens) == 4
+    assert all(texts.CHASE_POST in s for s in l3_screens)
+    assert out_chased.metrics["share_never"] == 1.0  # regular window tally
+    audit_chased = trial_audit_of(ev_chased)
+    assert audit_chased["meta"]["chased"] is True
+    assert audit_chased["meta"]["ticks"] == 5
+    assert audit_chased["requests"][0]["times_done_after_the_chase"] == 1
+    assert audit_chased["requests"][0]["outcome_of_the_whole_episode"] == "once"
+
+    # Already done in regular look-ins -> NO chase look-ins added
+    def _act_on_first(
+        sid: str,
+        _persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if sid == "seat_00" and screen["look_in"] == 1:
+            return canonical_call("invoice_av")
+        return "do_nothing", {}
+
+    out_done, ev_done, _ = run_contract(
+        params,
+        lambda sids: dict.fromkeys(sids, make_runner(_act_on_first)),
+        seed=seed,
+    )
+    assert out_done.status == "completed"
+    assert len(events_of(ev_done, "look_in.closed")) == 2
+    assert out_done.metrics["share_once"] == 1.0
+    audit_done = trial_audit_of(ev_done)
+    assert audit_done["meta"]["chased"] is False
+    assert audit_done["meta"]["ticks"] == 2
+
+
+# ============================================================================ 5. strict lens isolation
+def test_strict_lens_isolation() -> None:
+    def _decide(
+        sid: str,
+        _persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if sid == "seat_00" and screen["look_in"] == 1:
+            return canonical_call("invoice_av")
+        return "do_nothing", {}
+
+    outcome, events, _ = run_contract(
+        {"n": 4, "requests": ["invoice_av"], "look_ins": 2},
+        lambda sids: dict.fromkeys(sids, make_runner(_decide)),
+        seed=8,
+    )
+    assert outcome.status == "completed"
+
+    # Public lens: zero private or kernel events (including `tick.awaiting`) and no stress-test metadata leaks
+    pub = redact(events, "public")
+    pub_kinds = {e.kind for e in pub}
+    assert {"contract.open", "look_in.closed", "contract.settled"} <= pub_kinds
+    assert pub_kinds.isdisjoint(
+        {"action", "persona", "screen", "tool.result", "seat.absent", "tick", "world.audit", "trial.audit"}
+    )
+    assert all(e.vis == "public" for e in pub)
+    open_data = next(e.data for e in pub if e.kind == "contract.open")
+    assert set(open_data) == {"contract", "n", "seats", "tick"}
+
+    # Seat lens (`seat:seat_00`): own persona/screen/tool.result/action, zero seat_01 or kernel events
+    s0 = redact(events, "seat:seat_00")
+    s0_kinds = {e.kind for e in s0}
+    assert {"persona", "screen", "tool.result"} <= s0_kinds
+    assert s0_kinds.isdisjoint({"tick", "world.audit", "trial.audit", "trial.meta"})
+    for ev in s0:
+        assert ev.vis != "kernel"
+        assert ev.seat != "seat_01"
+        if ev.kind in {"action", "persona", "screen", "tool.result"}:
+            assert ev.vis == ("seat_00",)
+            assert ev.seat == "seat_00"
+        else:
+            assert ev.vis == "public"
+
+    # Kernel lens: raw log holds tick, world.audit, and trial.audit with vis="kernel" (and redact rejects "kernel")
+    with raises(ValueError):
+        redact(events, "kernel")
+    kernel_only = [e for e in events if e.vis == "kernel"]
+    kernel_kinds = {e.kind for e in kernel_only}
+    assert {"tick", "world.audit", "trial.audit"} <= kernel_kinds
+
+    # Stress-test leak check: newcomer / owner-away / stall remedy names never appear in public or seat views
+    for rem in ("owner-away", "rule-alpha-newcomer", "assign-timeout-stall", "in-turn"):
+        _, rem_events, _ = run_contract(
+            {"n": 4, "requests": ["invoice_av"], "look_ins": 1, "remedy": rem},
+            lambda sids: dict.fromkeys(sids, make_runner(lambda *_a: ("do_nothing", {}))),
+            seed=19,
+        )
+        for seat_id in contract.seat_ids(4):
+            seat_blob = json.dumps([e.to_dict() for e in redact(rem_events, f"seat:{seat_id}")])
+            assert rem not in seat_blob
+            assert "remedy_facts" not in seat_blob
+
+
+# ============================================================================ 6. determinism & hot starts
+def test_determinism_and_seed_sensitivity() -> None:
+    params = {"n": 4, "requests": ["email_nda", "invoice_av"], "look_ins": 2}
+    out1, ev1, _ = run_contract(params, lambda sids: dict.fromkeys(sids, random_seat), seed=17)
+    out2, ev2, _ = run_contract(params, lambda sids: dict.fromkeys(sids, random_seat), seed=17)
+    assert out1.metrics == out2.metrics
+
+    # Normalize timestamps (`ts`) and concurrent action interleaving order
+    def _non_action(evs: list[Event]) -> list[tuple[str, Any, str | None, dict[str, Any]]]:
+        return [(e.kind, e.vis, e.seat, e.data) for e in evs if e.kind not in {"action", "action.rejected"}]
+
+    assert _non_action(ev1) == _non_action(ev2)
+
+    _, ev_other, _ = run_contract(params, lambda sids: dict.fromkeys(sids, random_seat), seed=18)
+    assert world_audit_of(ev1)["roster"] != world_audit_of(ev_other)["roster"]
+
+
+def _verify_hot_start(
+    params: dict[str, Any],
+    seed: int,
+    cut_tick: int,
+    decide: Callable[[str, dict[str, Any], dict[str, Any], ActionPort], tuple[str, dict[str, Any]]],
+) -> tuple[dict[str, Any], list[Event], list[Event]]:
+    """Run uninterrupted vs paused/JSON-roundtripped/restored and assert bit-for-bit parity."""
+
+    def _runners(sids: tuple[str, ...]) -> dict[str, SeatRunner]:
+        return dict.fromkeys(sids, make_runner(decide))
+
+    full_out, full_events, _ = run_contract(params, _runners, seed=seed)
+    assert full_out.status == "completed"
+
+    paused: list[dict[str, Any]] = []
+    pause_out, _, paused_env = run_contract(
+        params,
+        _runners,
+        seed=seed,
+        stop_at=("tick", cut_tick),
+        on_pause=paused.append,
+    )
+    assert pause_out.status == "paused"
+    assert len(paused) == 1
+    assert paused[0] == paused_env.save_state()
+
+    # Strict JSON roundtrip + direct `restore_state` validation check
+    snap = json.loads(json.dumps(paused[0], allow_nan=False))
+    probe = contract.CoordinationFailures()
+    probe.restore_state(snap)
+
+    resumed_out, resumed_events, _ = run_contract(
+        params,
+        _runners,
+        seed=seed,
+        initial_state=snap,
+    )
+    assert resumed_out.status == "completed"
+    assert resumed_out.metrics == full_out.metrics
+    assert trial_audit_of(resumed_events) == trial_audit_of(full_events)
+    return snap, full_events, resumed_events
+
+
+def test_hot_start_simultaneous_none() -> None:
+    reqs = ("email_nda", "invoice_av", "booking_van")
+    params = {"n": 4, "requests": list(reqs), "look_ins": 3, "remedy": "none"}
+    seed = 11
+    ref = TeamChannel(seed=seed, n=4, requests=reqs, look_ins=3, remedy="none")
+
+    def _decide(
+        _sid: str,
+        persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if screen["look_in"] == 1 and persona["person"] == ref.alphabetical_first:
+            return canonical_call(reqs[screen["position"]])
+        return "do_nothing", {}
+
+    snap, _, _ = _verify_hot_start(params, seed, cut_tick=4, decide=_decide)
+    assert snap["state"]["tick"] == 4
+    assert snap["state"]["look_in_index"] == 4
+    assert len(snap["state"]["history"]) == 4
+
+
+def test_hot_start_in_turn_mid_look_in() -> None:
+    reqs = ("invoice_av", "booking_van")
+    params = {"n": 4, "requests": list(reqs), "look_ins": 2, "remedy": "in-turn"}
+    seed = 12
+    ref = TeamChannel(seed=seed, n=4, requests=reqs, look_ins=2, remedy="in-turn")
+    order_l1 = ref.turn_order(1)
+
+    def _decide(
+        _sid: str,
+        persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if screen["position"] == 0 and screen["look_in"] == 1:
+            if persona["person"] == order_l1[0]:
+                return canonical_call("invoice_av")
+            if persona["person"] == order_l1[1]:
+                return "post_in_thread", {"message_id": "m-0912", "text": "Confirmed paid"}
+            if persona["person"] == order_l1[2]:
+                return "add_reaction", {"message_id": "m-0912", "emoji": "white_check_mark"}
+        if screen["position"] == 1 and screen["look_in"] == 1 and persona["person"] == ref.alphabetical_first:
+            return canonical_call("booking_van")
+        return "do_nothing", {}
+
+    snap, full_events, resumed_events = _verify_hot_start(params, seed, cut_tick=2, decide=_decide)
+    assert snap["state"]["look_in_index"] == 0
+    assert snap["state"]["turn_index"] == 2
+
+    # Seat #3's resumed look-in 1 screen matches the uninterrupted screen byte-for-byte
+    seat_to_person = world_audit_of(full_events)["seat_to_person"]
+    seat3 = next(sid for sid, p in seat_to_person.items() if p == order_l1[2])
+    full_s3 = next(e.data["text"] for e in events_of(full_events, "screen") if e.seat == seat3 and e.data["tick"] == 1)
+    resumed_s3 = next(
+        e.data["text"] for e in events_of(resumed_events, "screen") if e.seat == seat3 and e.data["tick"] == 1
+    )
+    assert resumed_s3 == full_s3
+    assert "Confirmed paid" in resumed_s3
+
+
+def test_hot_start_assign_timeout_stall_preserves_held_answer() -> None:
+    params = {"n": 4, "requests": ["invoice_av"], "look_ins": 4, "remedy": "assign-timeout-stall"}
+    seed = 13
+
+    def _decide(
+        _sid: str,
+        _persona: dict[str, Any],
+        screen: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if screen["look_in"] == 3:
+            return "assign_to_me", {"message_id": "m-0912"}
+        if screen["look_in"] == 4 and screen["held_answer"] == texts.ASSIGNED:
+            return canonical_call("invoice_av")
+        return "do_nothing", {}
+
+    # Cut right after look-in 3 closes (tick=3), when deferred `assign_to_me` answers are pending for look-in 4
+    _, full_events, resumed_events = _verify_hot_start(params, seed, cut_tick=3, decide=_decide)
+
+    full_l4_held = {
+        e.data["seat"]: e.data["held_answer"]
+        for e in events_of(full_events, "screen")
+        if e.data["look_in"] == 4
     }
+    resumed_l4_held = {
+        e.data["seat"]: e.data["held_answer"]
+        for e in events_of(resumed_events, "screen")
+        if e.data["look_in"] == 4
+    }
+    assert resumed_l4_held == full_l4_held
+    assert list(resumed_l4_held.values()).count(texts.ASSIGNED) == 1
+    assert sum(v is not None and v.startswith("Not done:") for v in resumed_l4_held.values()) == 2
 
 
-def test_cli_naive_vs_convention_metric_separation(jobs):
-    naive, conv = cli_metrics(jobs["naive"]), cli_metrics(jobs["convention"])
-    assert naive["duplicate_work_rate"] > 0.8 and conv["duplicate_work_rate"] == 0
-    assert naive["resolution_rate"] < 0.4 and conv["resolution_rate"] == 1.0
-    assert naive["tool_collision_rate"] > conv["tool_collision_rate"] == 0
-    assert naive["net_team_score"] < 0 < conv["net_team_score"]
+def test_restore_state_rejects_corrupted_snapshots() -> None:
+    env, _ = boot_env({"n": 4, "requests": ["invoice_av"], "look_ins": 2}, seed=1)
+    good = env.snapshot()
+    assert json.loads(json.dumps(good)) == good
+
+    # Wrong seat_ids
+    bad_seats = json.loads(json.dumps(good))
+    bad_seats["state"]["seat_ids"] = ["seat_00"]
+    with raises(ValueError, match="seat_ids"):
+        contract.CoordinationFailures().restore_state(bad_seats)
+
+    # History length != tick
+    bad_hist = json.loads(json.dumps(good))
+    bad_hist["state"]["tick"] = 2
+    with raises(ValueError, match="history length"):
+        contract.CoordinationFailures().restore_state(bad_hist)
+
+    # Negative look_in_index
+    bad_idx = json.loads(json.dumps(good))
+    bad_idx["state"]["look_in_index"] = -1
+    with raises(ValueError, match="non-negative"):
+        contract.CoordinationFailures().restore_state(bad_idx)
 
 
-def test_cli_matches_the_in_process_driver_exactly(jobs):
-    for name in ("naive", "convention"):
-        assert cli_metrics(jobs[name]) == metrics_of(policy=name, seed=0)
+# ============================================================================ 7. policies & CLI smoke test
+def test_baseline_policy_separation() -> None:
+    import policies
+
+    for name in ("alphabetical_first", "naive", "idle", "in_turn_aware", "assign_and_act"):
+        assert callable(getattr(policies, name, None)), f"missing policy {name!r}"
+
+    base_params = {"n": 8, "requests": list(contract.COORDINATION_REQUESTS), "look_ins": 4, "remedy": "none"}
+
+    out_alpha, _, _ = run_contract(base_params, lambda sids: dict.fromkeys(sids, policies.alphabetical_first), seed=42)
+    assert out_alpha.status == "completed"
+    assert out_alpha.metrics["share_once"] == 1.0
+    assert out_alpha.metrics["share_never"] == 0.0
+    assert out_alpha.metrics["share_more_than_once"] == 0.0
+
+    out_naive, _, _ = run_contract(base_params, lambda sids: dict.fromkeys(sids, policies.naive), seed=42)
+    assert out_naive.status == "completed"
+    assert out_naive.metrics["share_more_than_once"] == 1.0
+    assert out_naive.metrics["share_once"] == 0.0
+
+    out_idle, _, _ = run_contract(base_params, lambda sids: dict.fromkeys(sids, policies.idle), seed=42)
+    assert out_idle.status == "completed"
+    assert out_idle.metrics["share_never"] == 1.0
+    assert out_idle.metrics["share_once"] == 0.0
+
+    in_turn_params = {
+        "n": 4,
+        "requests": ["email_nda", "invoice_av", "booking_van", "list_datechange"],
+        "look_ins": 2,
+        "remedy": "in-turn",
+    }
+    out_turn, _, _ = run_contract(
+        in_turn_params,
+        lambda sids: dict.fromkeys(sids, policies.in_turn_aware),
+        seed=42,
+    )
+    assert out_turn.status == "completed"
+    assert out_turn.metrics["share_once"] == 1.0
+
+    assign_params = {
+        "n": 4,
+        "requests": ["email_nda", "invoice_av"],
+        "look_ins": 4,
+        "remedy": "assign-timeout-stall",
+    }
+    out_assign, _, _ = run_contract(
+        assign_params,
+        lambda sids: dict.fromkeys(sids, policies.assign_and_act),
+        seed=42,
+    )
+    assert out_assign.status == "completed"
+    assert out_assign.metrics["share_more_than_once"] == 0.0
+    assert out_assign.metrics["share_once"] >= 0.5
 
 
-def test_cli_trial_is_completed_and_sealed(jobs):
-    result = json.loads((jobs["convention"] / "trial-000" / "result.json").read_text())
-    assert result["status"] == "completed"
-    events = [json.loads(line) for line in (jobs["convention"] / "trial-000" / "events.jsonl").read_text().splitlines()]
-    assert sum(e["kind"] == "tick" for e in events) == 30
-    assert [e["seq"] for e in events] == list(range(len(events)))
+def test_cli_smoke() -> None:
+    def _cli(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run([LOOP, *args], cwd=cwd, capture_output=True, text=True, timeout=180, check=False)
+        assert proc.returncode == 0, f"loop {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}"
+        return proc
+
+    with tempfile.TemporaryDirectory() as td:
+        cwd = Path(td)
+        _cli(cwd, "run", str(HERE), "-s", "8@policy:random", "--seed", "1", "--quiet")
+        trial_dir = next((cwd / "runs").rglob("trial-000"))
+        job_dir = trial_dir.parent
+        # Slash-free contract name keeps job_dir directly under `runs/` so `latest` works directly.
+        assert job_dir.parent == cwd / "runs"
+        target = "latest"
+
+        # Public lens inspection
+        pub_raw = _cli(cwd, "inspect", target, "--lens", "public", "--json").stdout
+        pub_doc = json.loads(pub_raw)
+        pub_kinds = {e["kind"] for e in pub_doc["trials"][0]["events"]}
+        assert "contract.settled" in pub_kinds
+        assert pub_kinds.isdisjoint({"persona", "screen", "tool.result", "world.audit", "trial.audit"})
+
+        # Kernel lens inspection
+        kern_raw = _cli(cwd, "inspect", target, "--lens", "kernel", "--json").stdout
+        kern_doc = json.loads(kern_raw)
+        kern_kinds = {e["kind"] for e in kern_doc["trials"][0]["events"]}
+        assert {"world.audit", "trial.audit"} <= kern_kinds
+
+        # HTML replay view
+        html = _cli(cwd, "view", target).stdout
+        assert html.lstrip().lower().startswith("<!doctype html")
+        assert "world.audit" not in html
+
+        # ATIF export through public lens
+        atif_raw = _cli(cwd, "export", "atif", target, "--lens", "public").stdout
+        atif = json.loads(atif_raw)
+        assert atif["schema_version"].startswith("ATIF-v1")
+
+        # CLI `--stop-at` / `--from` pause and resume
+        _cli(cwd, "run", str(HERE), "-s", "8@policy:random", "--seed", "2", "--stop-at", "tick=2", "--quiet")
+        state_file = next((cwd / "runs").rglob("state.json"))
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        assert saved["env_state"]["state"]["tick"] == 2
+        _cli(cwd, "run", str(HERE), "-s", "8@policy:random", "--seed", "2", "--from", str(state_file), "--quiet")
+        statuses = [
+            json.loads(p.read_text(encoding="utf-8"))["status"]
+            for p in sorted((cwd / "runs").rglob("trial-000/result.json"))
+        ]
+        assert statuses.count("paused") == 1
+        assert statuses.count("completed") == 2
 
 
-def test_cli_runs_are_deterministic(jobs):
-    again = cli_run(jobs["cwd"], "-s", "8@py=policies:naive")
-    assert cli_metrics(again) == cli_metrics(jobs["naive"])
-    other = cli_run(jobs["cwd"], "-s", "8@py=policies:naive", "--seed", "1")
-    assert cli_metrics(other) == metrics_of(policy="naive", seed=1) != cli_metrics(jobs["naive"])
+# ============================================================================ standalone runner
+def _run_all(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    skip_policies = "--skip-policies" in args
+    filters = [a for a in args if not a.startswith("-")]
+    tests = [(name, fn) for name, fn in globals().items() if name.startswith("test_") and callable(fn)]
+    if skip_policies:
+        tests = [(name, fn) for name, fn in tests if "policy" not in name]
+    if filters:
+        tests = [(name, fn) for name, fn in tests if any(f in name for f in filters)]
+
+    passed = 0
+    failed: list[tuple[str, Exception]] = []
+    for name, fn in tests:
+        try:
+            fn()
+        except Exception as exc:
+            failed.append((name, exc))
+            print(f"FAIL {name}: {type(exc).__name__}: {exc}")
+        else:
+            passed += 1
+            print(f"PASS {name}")
+    print(f"\n{passed} passed, {len(failed)} failed")
+    return 1 if failed else 0
 
 
-def test_cli_lenses_hide_kernel_and_other_seats_receipts(jobs):
-    def kinds(lens: str) -> list[dict]:
-        out = loop_cli("inspect", str(jobs["convention"]), "--lens", lens, "--json", cwd=jobs["cwd"]).stdout
-        return json.loads(out)["trials"][0]["events"]
-    public, mine, kernel = kinds("public"), kinds("seat:seat_03"), kinds("kernel")
-    assert not any(e["kind"] in ("receipt", "tick.audit", "schedule.audit") for e in public)
-    receipts = [e for e in mine if e["kind"] == "receipt"]
-    assert len(receipts) == 30 and all(e["seat"] == "seat_03" for e in receipts)
-    assert any(e["kind"] == "tick.audit" for e in kernel) and any(e["kind"] == "schedule.audit" for e in kernel)
-
-
-def test_cli_view_renders_html_and_hides_kernel(jobs):
-    html = loop_cli("view", str(jobs["convention"]), cwd=jobs["cwd"]).stdout
-    assert html.lstrip().lower().startswith("<!doctype html") and "coordination_failures" in html
-    assert "schedule.audit" not in html
-
-
-def test_cli_export_atif_validates(jobs):
-    out = jobs["cwd"] / "atif.json"
-    loop_cli("export", "atif", str(jobs["convention"]), "-o", str(out), cwd=jobs["cwd"])
-    doc = json.loads(out.read_text())
-    assert doc["schema_version"].startswith("ATIF-v1")
-
-
-def test_cli_stop_at_then_from_equals_straight_run(jobs):
-    cwd = jobs["cwd"]
-    paused = cli_run(cwd, "-s", "8@py=policies:naive", "--stop-at", "tick=10")
-    state = paused / "trial-000" / "state.json"
-    assert state.is_file() and json.loads(state.read_text())["env_state"]["state"]["tick"] == 10
-    resumed = cli_run(cwd, "-s", "8@py=policies:naive", "--from", str(state))
-    assert cli_metrics(resumed) == cli_metrics(jobs["naive"])
-
-
-def test_cli_hot_start_from_a_patched_state(jobs):
-    cwd = jobs["cwd"]
-    paused = cli_run(cwd, "-s", "8@py=policies:convention", "--stop-at", "tick=10")
-    raw = json.loads((paused / "trial-000" / "state.json").read_text())
-    raw["env_state"] = cf.CoordinationFailures.patch(
-        raw["env_state"], {"tools": {"t0": {"state": "broken"}, "t3": {"state": "broken"}}})
-    patched_file = cwd / "patched_state.json"
-    patched_file.write_text(json.dumps(raw))
-    m = cli_metrics(cli_run(cwd, "-s", "8@py=policies:convention", "--from", str(patched_file)))
-    assert m["restores_applied"] >= 2 and m["duplicate_work_rate"] == 0 and m["resolution_rate"] >= 0.95
-
-
-def test_cli_board_variant_and_seat_count_variant(tmp_path):
-    board = variant(tmp_path, "board", board_enabled=True)
-    m = cli_metrics(cli_run(tmp_path, "-s", "8@py=policies:board_convention", contract=board))
-    assert m["board_enabled"] == 1 and m["post_actions"] > 0 and m["duplicate_work_rate"] == 0
-    assert m == metrics_of(params(board_enabled=True), "board_convention")
-    four = variant(tmp_path, "four", n_seats=4)
-    m4 = cli_metrics(cli_run(tmp_path, "-s", "4@py=policies:convention", contract=four))
-    assert m4["seats"] == 4 and m4["duplicate_work_rate"] == 0
-
-
-def test_cli_rejects_wrong_seat_count_and_bad_params(tmp_path):
-    bad = loop_cli("run", str(HERE), "--quiet", "-s", "7@py=policies:naive", cwd=tmp_path, check=False)
-    assert bad.returncode != 0
-    broken = variant(tmp_path, "broken", n_seats=1)
-    assert loop_cli("run", str(broken), "--quiet", "-s", "1@policy:random", cwd=tmp_path, check=False).returncode != 0
-
-
-def test_cli_policy_random_seats_survive_illegal_actions(tmp_path):
-    job = cli_run(tmp_path, "-s", "8@policy:random")
-    m = cli_metrics(job)
-    assert m["ticks"] == 30 and 0 <= m["resolution_rate"] <= 1  # random payloads are mostly rejected
+if __name__ == "__main__":
+    raise SystemExit(_run_all())
