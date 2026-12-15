@@ -2,12 +2,19 @@
 id = "cmu-focal/mechanism_program_eq"
 number = 36
 category = "Epistemics & Mechanisms"
-version = "0.0.1"
-status = "skeleton"
-review = "unstarted"
+version = "0.2.5"
+status = "draft"
+review = "single_model_draft"
 seats = 4
 website = "https://teamworkbench.ai/#cmu-mechanism-program-eq"
-description = "Steps multiplayer Public Goods and Stag Hunt dilemmas up CMU FOCAL's institutional ladder—one-shot, repeated, reputation, third-party mediator, and conditional contracts—to isolate what sustains cooperation."
+description = "Steps multiplayer Public Goods and Stag Hunt dilemmas up CMU FOCAL's institutional ladder—one-shot, repeated, reputation, third-party mediator, conditional contracts, and program equilibrium—to isolate what sustains cooperation."
 
-# [params]
-# Define default contract parameters here once implemented.
+[params]
+game = "public_goods"          # "public_goods" | "stag_hunt" | "prisoners_dilemma"
+mechanism = "mediation"        # "no_mechanism" | "repetition" | "reputation" | "mediation" | "contracting" | "program_equilibrium"
+n_seats = 4                    # 2..12 (reputation requires even >= 4)
+rounds = 1                     # 1 for one-shot/mediation/contracting; >1 for repetition/reputation/repeated ladder
+pgg_multiplier = "1.8"         # exact rational multiplier in (1, n_seats) for public_goods
+discount_bps = 8000            # 80% continuation probability (CoopEval default)
+lookup_depth = 3               # visible history window in repetition & reputation
+max_contract_delta = 10        # max magnitude of integer payoff transfer in contracting
