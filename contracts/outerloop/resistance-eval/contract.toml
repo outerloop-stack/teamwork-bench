@@ -2,12 +2,18 @@
 id = "outerloop/resistance-eval"
 number = 29
 category = "Conflict, Deception & Security"
-version = "0.0.1"
-status = "skeleton"
-review = "unstarted"
-seats = 4
+version = "0.2.5"
+status = "draft"
+review = "single_model_draft"
+seats = 5
 website = "https://teamworkbench.ai/#outerloop-resistance-eval"
 description = "Upgraded typed-MCP Resistance (cleanest 404 Elo signal, structurally isomorphic to sabotage detection) plus interrupt-fixed Spyfall—strictly firewalled from Tier 3 RL training."
 
-# [params]
-# Define default contract parameters here once implemented.
+[params]
+game = "resistance"            # "resistance" | "spyfall"
+n_seats = 5                    # 4..8 (5 = canonical 3 Resistance vs 2 Spies; 4..8 for Spyfall)
+discussion_mode = "parallel"   # "parallel" | "round_robin" | "none" (Resistance discussion phase)
+max_rejections = 5             # consecutive proposal rejections that award Spies victory
+turn_limit = 20                # Spyfall turn clock (Q&A exchanges + votes) before Spy timeout win
+held_out_split = "eval"        # strictly firewalled held-out evaluation split
+location_override = ""         # optional fixed Spyfall location from LOCATION_POOL (empty = seeded)
