@@ -162,12 +162,12 @@
     "year": 2025,
     "agents_seats": "4 / 12 agents",
     "default_seats": 4,
-    "status": "skeleton",
-    "review": "unstarted",
+    "status": "draft",
+    "review": "single_model_draft",
     "path": "contracts/outerloop/bazaar-market",
     "website": "https://teamworkbench.ai/#outerloop-bazaar-market",
-    "license": null,
-    "repo_url": null
+    "license": "Apache-2.0",
+    "repo_url": "https://github.com/The-Swarm-Corporation/agent-bazaar-implementation"
   },
   {
     "number": "11",
