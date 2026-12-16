@@ -25,8 +25,6 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-import contract
-import policies
 from loop.core import (
     ActionPort,
     ActionSpec,
@@ -48,6 +46,9 @@ from loop.store import (
     write_result,
     write_state,
 )
+
+import contract
+import policies
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
