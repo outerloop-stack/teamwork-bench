@@ -400,10 +400,12 @@ def test_assign_to_me_legality_by_remedy() -> None:
         assert "assign_to_me" in [s.name for s in env_assign.action_specs("seat_00")]
         assert env_assign.legal(env_assign.state, "seat_00", contract.AssignToMe(message_id="m-0912")) is None
 
-    # Direct `TickKit.act` rejects via `legal()` (`illegal_action`)
+    # Direct `TickKit.act` rejects too. Newer loops-cli checks `action_specs` before `legal()`, so an
+    # omitted tool is `unknown_action`; older releases reached `legal()` (`illegal_action`). The
+    # `legal()` reason itself is asserted directly above.
     direct_ack = asyncio.run(env_none.act("seat_00", "tok", "assign_to_me", {"message_id": "m-0912"}))
     assert direct_ack.status == "rejected"
-    assert direct_ack.code == "illegal_action"
+    assert direct_ack.code in {"unknown_action", "illegal_action"}
 
     # End-to-end rejection through MediatedPort when remedy="none" (`unknown_action` since omitted from action_specs)
     acks: dict[str, list[Any]] = {}
