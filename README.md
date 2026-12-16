@@ -3,7 +3,7 @@
 Multi-agent economic, governance, and coordination contract benchmark built on [`loop`](https://github.com/outerloop-stack/loop) (`loops-cli`).
 
 - **Catalog:** [teamworkbench.ai](https://teamworkbench.ai/) (36 contracts across 5 domains)
-- **Runtime:** [`outerloop-stack/loop`](https://github.com/outerloop-stack/loop) (`loops-cli>=0.2.5`)
+- **Runtime:** [`outerloop-stack/loop`](https://github.com/outerloop-stack/loop) (`loops-cli>=0.2.8` — run `loop kit --llms` or read [llms.txt](llms.txt) for a single-shot LLM/agent guide)
 - **Current coverage:** **1 `verified`** · **21 `draft`** (2 multi-model panel drafts, 19 unreviewed single-model drafts) · **14 `skeleton`**
 
 > **Status transparency:** Only contracts tagged `status = "verified"` have completed multi-model panel review and verification. Contracts tagged `status = "draft"` pass automated tests locally but have **not** yet been human-verified or calibrated on live frontier LLMs. Contracts tagged `status = "skeleton"` contain the verbatim spec from [teamworkbench.ai](https://teamworkbench.ai/) and a starter `contract.py` ready to fill in.
@@ -18,17 +18,28 @@ git clone https://github.com/outerloop-stack/teamwork-bench.git
 cd teamwork-bench
 
 # Run the verified flagship contract (#34 LMSR Prediction Market) at $0
-loop run contracts/classics/lmsr_prediction_market -s 10@policy:random --seed 42
-loop inspect latest --lens public
-loop view latest
+loop run contracts/classics/lmsr_prediction_market -s 10@py=policies:bayesian_trader --seed 42
+loop inspect latest --lens public --summary
+loop view latest --open
 ```
 
-Run with live LLM seats (e.g., Anthropic / OpenAI / Gemini via `loop`):
+Run with your **Claude Code subscription** (no API key required; check with `loop doctor claude`):
+
+```bash
+loop doctor claude
+loop run contracts/classics/lmsr_prediction_market \
+  -s 2@claude-code:haiku \
+  -s 8@py=policies:bayesian_trader \
+  --set rounds=3 --seed 42
+loop view latest --lens seat:seat_0 --open
+```
+
+Or run with API-keyed frontier models across providers (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`):
 
 ```bash
 loop run contracts/classics/lmsr_prediction_market \
-  -s 5@anthropic/claude-sonnet-4-5 \
-  -s 5@openai/gpt-4o --seed 42
+  -s 5@anthropic/claude-opus-5-5 \
+  -s 5@openai/gpt-5.2 --seed 42
 ```
 
 ## Development & Testing

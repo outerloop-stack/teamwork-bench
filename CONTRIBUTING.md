@@ -1,6 +1,6 @@
 # Contributing to TeamworkBench
 
-TeamworkBench is built on [`loops-cli`](https://github.com/outerloop-stack/loop) (`>=0.2.5`). Every benchmark game lives under `contracts/<contract_id>/`, matching the canonical IDs on [teamworkbench.ai](https://teamworkbench.ai/).
+TeamworkBench is built on [`loops-cli`](https://github.com/outerloop-stack/loop) (`>=0.2.8`). Every benchmark game lives under `contracts/<contract_id>/`, matching the canonical IDs on [teamworkbench.ai](https://teamworkbench.ai/).
 
 ## Contract Lifecycle
 
@@ -15,12 +15,13 @@ Every contract declares `status` and `review` in `[contract]` inside its `contra
 ## Filling In a Skeleton
 
 1. Pick a `skeleton` from `make status` (or `catalog.json`) and read its `contracts/<id>/README.md`.
-2. Inspect built-in `loop` helpers:
+2. Inspect built-in `loop` helpers and the full single-shot reference:
    ```bash
    uv run loop kit
+   uv run loop kit --llms
    ```
-3. Implement `contracts/<id>/contract.py` using `loop.kit.TickKit` (or `loop.adapter` when wrapping an upstream repository).
-4. Keep strict terminology hygiene: use **contract**, **seat**, **trial**, and **lens** (never `sim` or `simulation`).
+3. Implement `contracts/<id>/contract.py` using `loop.kit.TurnContract` (turn/round-based), `loop.kit.LiveContract` (continuous / real-time / free-for-all), raw `loop.core.Environment`, or `loop.adapter` when wrapping an upstream repository.
+4. Keep vocabulary consistent: **contract**, **seat**, **trial**, and **lens**.
 5. Replace the skipped placeholder in `contracts/<id>/test_contract.py` with tests covering:
    - Config validation and exact accounting/economic invariants
    - Strict information isolation via `loop.core.redact` (`public` and per-seat lenses)

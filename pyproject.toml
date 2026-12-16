@@ -6,7 +6,7 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = [
-    "loops-cli>=0.2.5",
+    "loops-cli>=0.2.6",
 ]
 
 [project.optional-dependencies]

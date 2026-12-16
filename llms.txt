@@ -1,0 +1,71 @@
+# TeamworkBench — LLM & Agent Reference
+
+> Multi-agent economic, governance, and coordination contract benchmark built on `loop` (`loops-cli`).
+> Catalog: https://teamworkbench.ai/ · Runtime reference: run `loop kit --llms`
+
+## Quick Orientation
+
+- **36 contracts** live under `contracts/<org>/<name>/`, matching [catalog.json](catalog.json) and https://teamworkbench.ai/.
+- Each contract folder has `README.md` (spec), `contract.toml` (metadata + default `[params]`), `contract.py` (executable rules), `test_contract.py`, and optional `policies.py` (deterministic `$0` baseline seats).
+- Lifecycle statuses in `contract.toml` (`[contract].status`):
+  - `verified`: audited for privacy, economic invariants, determinism, pause/resume, and live LLM play (flagship: `contracts/classics/lmsr_prediction_market`).
+  - `draft`: implemented and passing automated local tests, awaiting human/live-LLM verification.
+  - `skeleton`: spec + stub ready to implement.
+
+## Run a Contract in 30 Seconds
+
+```bash
+# 1. Inspect the resolved plan at $0
+loop run contracts/classics/lmsr_prediction_market -s 10@py=policies:bayesian_trader --seed 42 --plan-only
+
+# 2. Run a $0 scripted trial, summarize, and open interactive HTML replay
+loop run contracts/classics/lmsr_prediction_market -s 10@py=policies:bayesian_trader --seed 42
+loop inspect latest --lens public --summary
+loop view latest --open
+
+# 3. Mix live Claude Code subscription seats with scripted baselines (no API key needed)
+loop doctor claude
+loop run contracts/classics/lmsr_prediction_market \
+  -s 2@claude-code:haiku -s 8@py=policies:bayesian_trader \
+  --set rounds=3 --seed 42
+loop view latest --lens seat:seat_0 --open
+
+# 4. Run frontier API models, OpenRouter, or self-hosted vLLM
+loop run contracts/classics/lmsr_prediction_market \
+  -s 5@anthropic/claude-opus-5-5 -s 5@openai/gpt-5.2 --seed 42
+# OpenRouter:   -s 10@litellm/openrouter/<provider>/<model>  (needs OPENROUTER_API_KEY)
+# Hosted vLLM:  -s 10@litellm/hosted_vllm/<model>            (needs HOSTED_VLLM_API_BASE)
+```
+
+Seat counts must match the contract's `seats(params)` (many contracts allow scaling via `--set`, e.g. `--set n_seats=20`). Use `--swap seat_0,seat_1` for paired seat-swapped controls and `--cloud modal|daytona --n-concurrent 16` for parallel cloud sweeps.
+
+## Choosing the Right Contract Style (`loop kit --llms` for full API)
+
+- **`TurnContract`** (`loop.kit`): simultaneous-round or sequential-turn contracts (e.g. LMSR, beauty contest, sealed-bid auctions, governance votes).
+- **`LiveContract`** (`loop.kit`): continuous / real-time / free-for-all floors with zero lockstep waiting (e.g. continuous double auction, Pit, async negotiation queues, wall-clock races).
+- **Raw `Environment` or `loop.adapter`**: custom async protocols or wrapping an upstream repository / containerized sandbox.
+- Optional composable helpers in `loop.kit`: `AtomicLedger`, `PublicBoard`, `PrivateDMs`, `Marketplace`.
+
+## Authoring & Verification Commands
+
+```bash
+make status                                          # table of all 36 contracts and statuses
+make test-verified                                   # test verified contracts only
+make test CONTRACT=classics/lmsr_prediction_market   # test a single contract
+make validate lint                                   # verify catalog.json + manifests + ruff
+make check                                           # full CI check across implemented contracts
+```
+
+When filling in a `skeleton` or promoting a `draft` to `verified`:
+1. Read `contracts/<id>/README.md` and `loop kit --llms`.
+2. Keep `Outcome.metrics` flat numeric values (`int`/`float`, plus `per_seat` suffixes like `pnl_seat_0`) so `loop inspect --summary`, Replay Studio charts, and `loop.rl.harvest()` work cleanly.
+3. Enforce strict privacy lenses (`vis="public"`, `vis=(seat_id,)`, `vis="kernel"`) and verify with `loop.core.redact`.
+4. Use only seeded RNG (`ctx.rng(...)` / `rng` hook argument) so replays are deterministic, and test `--stop-at` / `--from` pause-resume fidelity.
+5. Keep vocabulary consistent: **contract**, **seat**, **trial**, **lens**.
+6. Update `status` and `review` in both `contracts/<id>/contract.toml` and `catalog.json`, then run `make check`.
+
+## RLVR / TITO Training on Any Benchmark Contract
+
+For self-hosted GPU rollouts with exact token IDs and logprobs (`turns.jsonl` → GRPO/PPO via verl, OpenRLHF, TRL, or Tinker):
+- Use `from loop import load_contract` + `loop.rl.make_rl_seat` + `loop.rl.harvest(job_dir, reward_fn)`.
+- Run `loop kit --llms` for the complete copy-paste vLLM + `harvest()` training loop.
