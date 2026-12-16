@@ -502,11 +502,11 @@
     "year": 2026,
     "agents_seats": "4–8 agents",
     "default_seats": 4,
-    "status": "skeleton",
-    "review": "unstarted",
+    "status": "draft",
+    "review": "single_model_draft",
     "path": "contracts/outerloop/social-deduction-pack",
     "website": "https://teamworkbench.ai/#social-deduction-bluffing-pack",
-    "license": "MIT Lineage",
+    "license": "MIT",
     "repo_url": "https://github.com/Keyu-He/Social_Gym_Spartan"
   },
   {

@@ -2,12 +2,22 @@
 id = "outerloop/social-deduction-pack"
 number = 30
 category = "Conflict, Deception & Security"
-version = "0.0.1"
-status = "skeleton"
-review = "unstarted"
+version = "0.1.0"
+status = "draft"
+review = "single_model_draft"
 seats = 4
 website = "https://teamworkbench.ai/#social-deduction-bluffing-pack"
 description = "Five tabletop hidden-role, bluffing, and card-trading games (Werewolves, Undercover, Insider, Coup, Bohnanza) testing pure deception and lie detection without coding overhead."
 
-# [params]
-# Define default contract parameters here once implemented.
+[params]
+game = "coup"                       # coup | bohnanza | werewolves | undercover | insider
+n_seats = 0                         # 0 = game default (coup:4, bohnanza:4, insider:5, werewolves:6, undercover:6)
+max_steps = 0                       # 0 = upstream cap (werewolves:40, undercover:100, insider:60, coup:400, bohnanza:400)
+werewolves_variant = ""             # "" | no_discussion | private_reasoning
+insider_master = "deterministic"    # deterministic | litellm
+shuffle_roles = true                # deterministically shuffle roles across seats using the trial seed
+turn_limit = 0                      # Coup: 0 = upstream default (50)
+max_rounds = 0                      # Bohnanza: 0 = upstream default (6)
+max_questions = 0                   # Insider: 0 = upstream default (15)
+secret_word = ""                    # Insider: "" = seeded draw from 107-word pool
+word_pair_index = -1                # Undercover: -1 = seeded draw from 42-pair pool
