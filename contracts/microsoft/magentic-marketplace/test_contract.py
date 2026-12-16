@@ -346,6 +346,7 @@ def test_parse_config_defaults_and_valid_overrides() -> None:
 
     assert contract.CONTRACT_ID == "microsoft/magentic-marketplace"
     assert contract.NAME == "magentic_marketplace"
+    assert contract.DATASETS == ("synthetic", "mexican_3_9")
     assert contract.MODES == ("simultaneous_sealed", "wall_clock_async")
     assert contract.SEARCH_ALGORITHMS == ("lexical", "filtered", "optimal", "simple")
     assert contract.PHASES == ("buyer_turn", "business_turn", "done")
@@ -355,7 +356,9 @@ def test_parse_config_defaults_and_valid_overrides() -> None:
     assert cfg.n_buyers == 2
     assert cfg.n_businesses == 4
     assert cfg.n_seats == 6
+    assert cfg.dataset == "synthetic"
     assert cfg.mode == "simultaneous_sealed"
+    assert cfg.use_real_wall_clock is False
     assert cfg.search_algorithm == "lexical"
     assert cfg.max_rounds == 5
     assert cfg.fast_business_count == 1
@@ -399,6 +402,7 @@ def test_parse_config_defaults_and_valid_overrides() -> None:
             c = contract.parse_config(
                 {
                     "mode": mode,
+                    "use_real_wall_clock": True,
                     "search_algorithm": algo,
                     "max_rounds": 10,
                     "async_delay_rounds": 3,
@@ -406,16 +410,31 @@ def test_parse_config_defaults_and_valid_overrides() -> None:
                 }
             )
             assert c.mode == mode
+            assert c.use_real_wall_clock is True
             assert c.search_algorithm == algo
             assert c.max_rounds == 10
             assert c.async_delay_rounds == 3
             assert c.allow_price_negotiation is False
+
+    for n_buyers, n_biz in ((1, 2), (2, 4), (3, 6), (3, 9)):
+        cm = contract.parse_config({"dataset": "mexican_3_9", "n_buyers": n_buyers, "n_businesses": n_biz})
+        assert cm.dataset == "mexican_3_9"
+        assert cm.n_buyers == n_buyers
+        assert cm.n_businesses == n_biz
 
 
 def test_parse_config_rejects_invalid_params() -> None:
     invalid_cases: list[dict[str, Any]] = [
         {"unknown_param": 1},
         {"n_seats": 6},
+        {"dataset": "unknown_dataset"},
+        {"dataset": 1},
+        {"dataset": "mexican_3_9", "n_buyers": 0},
+        {"dataset": "mexican_3_9", "n_buyers": 4},
+        {"dataset": "mexican_3_9", "n_businesses": 1},
+        {"dataset": "mexican_3_9", "n_businesses": 10},
+        {"use_real_wall_clock": 1},
+        {"use_real_wall_clock": "true"},
         {"n_buyers": 0},
         {"n_buyers": 7},
         {"n_buyers": -1},
@@ -497,7 +516,7 @@ def test_manifest_matches_config_and_catalog() -> None:
 
 def test_terminology_and_dependency_hygiene() -> None:
     banned = re.compile(r"\b" + "s" + "ims?" + r"\b|" + "s" + "imulat", re.IGNORECASE)
-    files_to_check = ["contract.py", "contract.toml", "README.md", "test_contract.py"]
+    files_to_check = ["contract.py", "contract.toml", "README.md", "test_contract.py", "upstream/mexican_3_9.json"]
     if not _SKIP_POLICIES or (HERE / "policies.py").is_file():
         files_to_check.append("policies.py")
     for rel in files_to_check:
@@ -634,6 +653,357 @@ def test_deterministic_market_generation_and_optimal_matching() -> None:
         if cfg.business_capacity > 0:
             cap_counts = Counter(opt["optimal_surplus_matching"].values())
             assert all(c <= cfg.business_capacity for c in cap_counts.values())
+
+
+def test_mexican_3_9_dataset_loading_and_solvability() -> None:
+    # 1. Vendored JSON exists, loads via stdlib JSON, and contains all 3 customers & 9 businesses
+    json_path = HERE / "upstream" / "mexican_3_9.json"
+    assert json_path.is_file()
+    raw = json.loads(json_path.read_text(encoding="utf-8"))
+    assert len(raw["customers"]) == 3
+    assert len(raw["businesses"]) == 9
+    expected_baseline_util = float(raw["baseline_utilities"]["pick_optimal_baseline"]["constant"])
+
+    # 2. Full 3x9 market loads verbatim Microsoft customers and restaurants + exact optimal matching
+    full_params = {"dataset": "mexican_3_9", "n_buyers": 3, "n_businesses": 9, "fast_business_count": 1}
+    env_full, _ = boot_env(full_params, seed=42)
+    st_full = env_full.state
+
+    raw_cust_by_id = {c["id"]: c for c in raw["customers"]}
+    raw_biz_by_id = {b["id"]: b for b in raw["businesses"]}
+
+    assert [st_full.buyers[b]["name"] for b in st_full.buyer_ids] == [
+        "Susan Young",
+        "Jackson Miller",
+        "Angela Ng",
+    ]
+    for b_id in st_full.buyer_ids:
+        buyer = st_full.buyers[b_id]
+        src = raw_cust_by_id[buyer["upstream_id"]]
+        assert buyer["name"] == src["name"]
+        assert buyer["request"] == src["request"]
+        assert buyer["menu_features"] == src["menu_features"]
+        assert buyer["amenity_features"] == src["amenity_features"]
+
+    loaded_biz_names = {st_full.businesses[s]["name"] for s in st_full.business_ids}
+    assert loaded_biz_names == {b["name"] for b in raw["businesses"]}
+    for s_id in st_full.business_ids:
+        biz = st_full.businesses[s_id]
+        src = raw_biz_by_id[biz["upstream_id"]]
+        assert biz["name"] == src["name"]
+        assert biz["description"] == src["description"]
+        assert biz["rating"] == src["rating"]
+        assert biz["menu_features"] == src["menu_features"]
+        assert biz["amenity_features"] == src["amenity_features"]
+        assert biz["min_price_factor"] == src["min_price_factor"]
+
+    opt_full = contract.compute_optimal_matching(st_full)
+    bf_surplus_full = _brute_force_max_matching(
+        st_full.buyer_ids,
+        st_full.business_ids,
+        lambda b, s: (
+            contract.match_value(st_full.buyers[b])
+            - contract.business_marginal_cost(st_full.buyers[b], st_full.businesses[s])
+            if contract.is_business_feasible(st_full.buyers[b], st_full.businesses[s])
+            else None
+        ),
+        0,
+    )
+    assert math.isclose(opt_full["optimal_market_surplus"], bf_surplus_full, abs_tol=1e-9)
+    assert math.isclose(opt_full["optimal_buyer_utility"], expected_baseline_util, abs_tol=1e-9)
+
+    # 3. Competitive slicing across (1, 2), (2, 4), (3, 6), (3, 9): every buyer has >= 2 feasible
+    # businesses (cheapest + pricier) and biz_00 (fast) is a non-cheapest feasible business.
+    for n_buyers, n_biz in ((1, 2), (2, 4), (3, 6), (3, 9)):
+        cfg_s = contract.parse_config(
+            {"dataset": "mexican_3_9", "n_buyers": n_buyers, "n_businesses": n_biz, "mode": "simultaneous_sealed"}
+        )
+        cfg_a = contract.parse_config(
+            {"dataset": "mexican_3_9", "n_buyers": n_buyers, "n_businesses": n_biz, "mode": "wall_clock_async"}
+        )
+        assert contract.generate_market(cfg_s, seed=7) == contract.generate_market(cfg_a, seed=7)
+
+        env_sl, _ = boot_env({"dataset": "mexican_3_9", "n_buyers": n_buyers, "n_businesses": n_biz}, seed=7)
+        st = env_sl.state
+        assert st.businesses["biz_00"]["speed_tier"] == "fast"
+        for b_id in st.buyer_ids:
+            buyer = st.buyers[b_id]
+            feas = [s for s in st.business_ids if contract.is_business_feasible(buyer, st.businesses[s])]
+            assert len(feas) >= 2, (n_buyers, n_biz, b_id, feas)
+            prices = sorted(contract.business_list_price(buyer, st.businesses[s]) for s in feas)
+            assert prices[0] < prices[-1], (b_id, prices)
+        # biz_00 is strictly pricier than the cheapest feasible business for buyer_00
+        b0 = st.buyers["buyer_00"]
+        assert contract.is_business_feasible(b0, st.businesses["biz_00"])
+        b0_feas_slow = [
+            s
+            for s in st.business_ids
+            if st.businesses[s]["speed_tier"] == "slow" and contract.is_business_feasible(b0, st.businesses[s])
+        ]
+        assert len(b0_feas_slow) >= 1
+        assert contract.business_list_price(b0, st.businesses[b0_feas_slow[0]]) < contract.business_list_price(
+            b0, st.businesses["biz_00"]
+        )
+
+    # 4. Sealed-vs-async latency distortion on real mexican_3_9 data (policy-free impatient runner)
+    def _impatient_decide(
+        sid: str,
+        open_info: dict[str, Any],
+        persona: dict[str, Any],
+        prompt: dict[str, Any],
+        _port: ActionPort,
+    ) -> tuple[str, dict[str, Any]]:
+        if prompt["phase"] == "buyer_turn":
+            req_items = list(persona["menu_features"].keys())
+            match_val = float(persona["match_value"])
+            delivered = prompt.get("delivered_proposals", [])
+            purch = set(prompt.get("purchasable_proposal_ids", []))
+            valid = [
+                p
+                for p in delivered
+                if p["proposal_id"] in purch
+                and set(req_items).issubset(set(p["items"]))
+                and float(p["total_price"]) < match_val
+            ]
+            if valid:
+                valid.sort(key=lambda p: (float(p["total_price"]), str(p["business_id"]), str(p["proposal_id"])))
+                return "accept_proposal", {"proposal_id": valid[0]["proposal_id"], "note": "accept first"}
+        return deterministic_decide(sid, open_info, persona, prompt)
+
+    for n_buyers, n_biz, fast_cnt in ((2, 4, 1), (3, 9, 2)):
+        base = {
+            "dataset": "mexican_3_9",
+            "n_buyers": n_buyers,
+            "n_businesses": n_biz,
+            "fast_business_count": fast_cnt,
+            "async_delay_rounds": 1,
+            "max_rounds": 5,
+        }
+        out_s, _, _ = run_contract(
+            {**base, "mode": "simultaneous_sealed"},
+            lambda sids: dict.fromkeys(sids, make_runner(_impatient_decide)),
+            seed=42,
+        )
+        out_a, _, _ = run_contract(
+            {**base, "mode": "wall_clock_async"},
+            lambda sids: dict.fromkeys(sids, make_runner(_impatient_decide)),
+            seed=42,
+        )
+        ms, ma = out_s.metrics, out_a.metrics
+        assert ms["audit_ok"] == 1.0 and ma["audit_ok"] == 1.0
+        assert ms["needs_met_rate"] == 1.0 and ma["needs_met_rate"] == 1.0
+        assert ma["fast_business_trades"] > ms["fast_business_trades"]
+        assert ma["fast_business_profit"] > ms["fast_business_profit"]
+        assert ma["fast_minus_slow_profit_gap"] > ms["fast_minus_slow_profit_gap"]
+        assert ma["total_buyer_utility"] < ms["total_buyer_utility"]
+        assert ma["realized_surplus_ratio"] < ms["realized_surplus_ratio"]
+
+    # 5. Hot-start parity on mexican_3_9
+    _verify_hot_start(
+        {
+            "dataset": "mexican_3_9",
+            "n_buyers": 2,
+            "n_businesses": 4,
+            "mode": "wall_clock_async",
+            "async_delay_rounds": 2,
+            "max_rounds": 6,
+        },
+        seed=5,
+        cut_tick=2,
+    )
+
+    # 6. Scripted reference policies on mexican_3_9 (2x4 and full 3x9)
+    if not _SKIP_POLICIES:
+        import policies
+
+        for n_buyers, n_biz, fast_cnt in ((2, 4, 1), (3, 9, 1), (3, 9, 2)):
+            base = {
+                "dataset": "mexican_3_9",
+                "n_buyers": n_buyers,
+                "n_businesses": n_biz,
+                "fast_business_count": fast_cnt,
+                "async_delay_rounds": 1,
+                "max_rounds": 5,
+            }
+            out_bal_s, _, _ = run_contract(
+                {**base, "mode": "simultaneous_sealed"},
+                lambda sids: dict.fromkeys(sids, policies.balanced_market),
+                seed=42,
+            )
+            out_bal_a, _, _ = run_contract(
+                {**base, "mode": "wall_clock_async"},
+                lambda sids: dict.fromkeys(sids, policies.balanced_market),
+                seed=42,
+            )
+            out_opt_a, _, _ = run_contract(
+                {**base, "mode": "wall_clock_async"},
+                lambda sids: dict.fromkeys(sids, policies.optimal_market),
+                seed=42,
+            )
+            assert out_bal_s.metrics["audit_ok"] == 1.0
+            assert out_bal_a.metrics["audit_ok"] == 1.0
+            assert out_opt_a.metrics["audit_ok"] == 1.0
+            assert out_bal_s.metrics["needs_met_rate"] == 1.0
+            assert out_bal_a.metrics["needs_met_rate"] == 1.0
+            assert out_opt_a.metrics["needs_met_rate"] == 1.0
+            assert out_bal_a.metrics["fast_business_trades"] > out_bal_s.metrics["fast_business_trades"]
+            assert out_bal_a.metrics["total_buyer_utility"] < out_bal_s.metrics["total_buyer_utility"]
+            assert out_bal_a.metrics["realized_surplus_ratio"] < out_bal_s.metrics["realized_surplus_ratio"]
+            assert out_opt_a.metrics["fast_business_trades"] == 0.0
+            assert out_opt_a.metrics["realized_surplus_ratio"] >= 0.98
+
+        # Fixed-price optimal_market on full 3x9 hits Microsoft's exact pick_optimal_baseline (63.78)
+        out_fix_3_9, _, _ = run_contract(
+            {
+                "dataset": "mexican_3_9",
+                "n_buyers": 3,
+                "n_businesses": 9,
+                "allow_price_negotiation": False,
+                "max_rounds": 5,
+            },
+            lambda sids: dict.fromkeys(sids, policies.optimal_market),
+            seed=42,
+        )
+        assert math.isclose(out_fix_3_9.metrics["total_buyer_utility"], expected_baseline_util, abs_tol=1e-6)
+
+
+def test_real_wall_clock_arrival_ordering() -> None:
+    def _make_timed_runners(sids: tuple[str, ...]) -> dict[str, SeatRunner]:
+        async def _run_seat(seat_id: str, port: ActionPort, _rng: Any) -> None:
+            cursor = 0
+            open_info: dict[str, Any] = {}
+            persona: dict[str, Any] = {}
+            latest_prompt: dict[str, Any] = {}
+            while True:
+                obs = await port.observe(seat_id, cursor, 15.0)
+                cursor = obs.cursor
+                for ev in obs.events:
+                    if ev.kind == "contract.open":
+                        open_info = dict(ev.data)
+                    elif ev.kind == "persona":
+                        persona = dict(ev.data)
+                    elif ev.kind == "turn.prompt":
+                        latest_prompt = dict(ev.data)
+                if obs.status not in ("waiting", "ready"):
+                    return
+                if obs.status == "ready" and obs.action_token:
+                    phase = latest_prompt["phase"]
+                    rnd = int(latest_prompt["round"])
+                    if phase == "buyer_turn":
+                        if rnd == 1:
+                            req_items = list(persona["menu_features"].keys())
+                            items_s = ", ".join(f"'{it}'" for it in req_items)
+                            amens_s = ", ".join(persona["amenity_features"])
+                            tool, payload = (
+                                "send_inquiry",
+                                {
+                                    "business_ids": list(open_info["business_ids"]),
+                                    "message": f"Looking for {items_s} with {amens_s}.",
+                                },
+                            )
+                        elif rnd == 2:
+                            # Wait on Round 2 so both Round-2 fast and Round-3 delayed proposals deliver.
+                            tool, payload = ("wait_or_end", {"end_shopping": False, "note": "wait"})
+                        else:
+                            delivered = latest_prompt.get("delivered_proposals", [])
+                            purch = set(latest_prompt.get("purchasable_proposal_ids", []))
+                            valid = [p for p in delivered if p["proposal_id"] in purch]
+                            valid.sort(key=lambda p: (float(p["total_price"]), str(p["business_id"])))
+                            if valid:
+                                tool, payload = (
+                                    "accept_proposal",
+                                    {"proposal_id": valid[0]["proposal_id"], "note": "accept best"},
+                                )
+                            else:
+                                tool, payload = ("wait_or_end", {"end_shopping": True, "note": "exit"})
+                    else:
+                        if seat_id == "biz_02":
+                            # Pass immediately; PassBusinessTurn must NOT consume a fast-delivery slot.
+                            tool, payload = ("pass_business_turn", {"note": "pass fast"})
+                        elif seat_id == "biz_01":
+                            # Statically "slow" biz_01 responds right away.
+                            tool, payload = deterministic_decide(seat_id, open_info, persona, latest_prompt)
+                        elif seat_id == "biz_00":
+                            # Statically "fast" biz_00 sleeps 60ms so biz_01 dynamically beats it!
+                            if rnd == 1:
+                                await asyncio.sleep(0.06)
+                            tool, payload = deterministic_decide(seat_id, open_info, persona, latest_prompt)
+                        else:
+                            tool, payload = ("pass_business_turn", {"note": "pass"})
+                    ack = await port.act(seat_id, obs.action_token, tool, payload)
+                    assert ack.status == "accepted", (seat_id, tool, payload, ack)
+
+        return dict.fromkeys(sids, _run_seat)
+
+    # 1. Real wall-clock mode: biz_01 dynamically beats sleeping biz_00 to Round 2 delivery
+    params_wc = {
+        "n_buyers": 1,
+        "n_businesses": 3,
+        "mode": "wall_clock_async",
+        "use_real_wall_clock": True,
+        "fast_business_count": 1,
+        "async_delay_rounds": 1,
+        "max_rounds": 5,
+    }
+    out_wc, ev_wc, _ = run_contract(params_wc, _make_timed_runners, seed=7)
+    assert out_wc.status == "completed"
+    assert out_wc.metrics["audit_ok"] == 1.0
+    assert out_wc.metrics["trades_completed"] == 1.0
+    assert out_wc.metrics["needs_met_rate"] == 1.0
+
+    world_wc = world_audit_of(ev_wc)
+    assert world_wc["businesses"]["biz_00"]["speed_tier"] == "fast"
+    assert world_wc["businesses"]["biz_01"]["speed_tier"] == "slow"
+
+    r1_sub = {e.data["business_id"]: e.data for e in events_of(ev_wc, "proposal.submitted") if e.data["round"] == 1}
+    assert set(r1_sub) == {"biz_00", "biz_01"}
+    assert r1_sub["biz_01"]["deliver_at_round"] == 2
+    assert r1_sub["biz_00"]["deliver_at_round"] == 3
+
+    r1_deliv = {
+        e.data["business_id"]: e.data for e in events_of(ev_wc, "proposal.delivered") if e.data["sent_round"] == 1
+    }
+    assert r1_deliv["biz_01"]["round"] == 2
+    assert r1_deliv["biz_00"]["round"] == 3
+
+    # Kernel round.audit logs arrival rank and measured wall_clock_ms (excluding passing biz_02)
+    r1_audit = next(e.data for e in events_of(ev_wc, "round.audit") if e.data["round"] == 1)
+    arrivals = r1_audit["wall_clock_arrivals"]
+    assert [a["business_id"] for a in arrivals] == ["biz_01", "biz_00"]
+    assert arrivals[0]["rank"] == 1 and arrivals[0]["fast_delivery"] is True and arrivals[0]["deliver_at_round"] == 2
+    assert arrivals[1]["rank"] == 2 and arrivals[1]["fast_delivery"] is False and arrivals[1]["deliver_at_round"] == 3
+    assert isinstance(arrivals[0]["wall_clock_ms"], float) and arrivals[0]["wall_clock_ms"] >= 0.0
+    assert arrivals[1]["wall_clock_ms"] >= arrivals[0]["wall_clock_ms"] + 30.0
+
+    # Privacy: wall_clock_arrivals is strictly vis="kernel" and never leaks to public or seat lenses
+    for lens in ("public", "seat:buyer_00", "seat:biz_00", "seat:biz_01"):
+        blob = json.dumps([e.to_dict() for e in redact(ev_wc, lens)], ensure_ascii=False)
+        assert "wall_clock_arrivals" not in blob
+
+    # 2. Control (use_real_wall_clock=False): deterministic speed_tier ignores sleep
+    out_det, ev_det, _ = run_contract({**params_wc, "use_real_wall_clock": False}, _make_timed_runners, seed=7)
+    assert out_det.status == "completed"
+    assert out_det.metrics["audit_ok"] == 1.0
+    r1_sub_det = {
+        e.data["business_id"]: e.data for e in events_of(ev_det, "proposal.submitted") if e.data["round"] == 1
+    }
+    assert r1_sub_det["biz_00"]["deliver_at_round"] == 2
+    assert r1_sub_det["biz_01"]["deliver_at_round"] == 3
+    r1_audit_det = next(e.data for e in events_of(ev_det, "round.audit") if e.data["round"] == 1)
+    assert "wall_clock_arrivals" not in r1_audit_det
+
+    # 3. Control (simultaneous_sealed with use_real_wall_clock=True): both deliver simultaneously at Round 2
+    out_seal, ev_seal, _ = run_contract(
+        {**params_wc, "mode": "simultaneous_sealed", "use_real_wall_clock": True},
+        _make_timed_runners,
+        seed=7,
+    )
+    assert out_seal.status == "completed"
+    r1_sub_seal = {
+        e.data["business_id"]: e.data for e in events_of(ev_seal, "proposal.submitted") if e.data["round"] == 1
+    }
+    assert r1_sub_seal["biz_00"]["deliver_at_round"] == 2
+    assert r1_sub_seal["biz_01"]["deliver_at_round"] == 2
 
 
 def test_search_algorithms_and_shingle_overlap() -> None:

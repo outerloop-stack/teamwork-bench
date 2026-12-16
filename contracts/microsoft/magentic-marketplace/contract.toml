@@ -10,9 +10,11 @@ website = "https://teamworkbench.ai/#microsoft-magentic-marketplace"
 description = "Two-sided buyer/business market comparing Outerloop's latency-fair simultaneous_sealed clearing against upstream wall_clock_async to isolate speed-advantage distortion."
 
 [params]
-n_buyers = 2                   # buyer count, 1..6 (total seats = n_buyers + n_businesses)
-n_businesses = 4               # business count, 2..12
+n_buyers = 2                   # buyer count, 1..6 (1..3 on dataset="mexican_3_9")
+n_businesses = 4               # business count, 2..12 (2..9 on dataset="mexican_3_9")
+dataset = "synthetic"          # market dataset: "synthetic" or "mexican_3_9" (vendored Microsoft data)
 mode = "simultaneous_sealed"   # clearing mode: "simultaneous_sealed" or "wall_clock_async"
+use_real_wall_clock = false    # in wall_clock_async, rank deliveries by measured wall-clock arrival time
 search_algorithm = "lexical"   # search ranking: "lexical", "filtered", "optimal", or "simple"
 max_rounds = 5                 # maximum market rounds, 3..10
 fast_business_count = 1        # fast-tier businesses (biz_00..), 0..n_businesses-1

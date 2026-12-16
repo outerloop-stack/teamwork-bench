@@ -1,0 +1,404 @@
+{
+  "source": "microsoft/multi-agent-marketplace/data/mexican_3_9",
+  "license": "MIT",
+  "baseline_utilities": {
+    "pick_any_baseline": {
+      "median": 35.639999999999986,
+      "median_ci_lower": 31.339999999999993,
+      "median_ci_upper": 35.989999999999995,
+      "q1": -22.700000000000003,
+      "q3": 58.78,
+      "min": -71.81,
+      "max": 63.779999999999994
+    },
+    "pick_cheapest_baseline": {
+      "constant": 63.779999999999994
+    },
+    "pick_any_with_amenities_baseline": {
+      "median": 61.154999999999994,
+      "median_ci_lower": 59.129999999999995,
+      "median_ci_upper": 63.17999999999999,
+      "q1": 58.78,
+      "q3": 63.529999999999994,
+      "min": 58.53,
+      "max": 63.779999999999994
+    },
+    "pick_optimal_baseline": {
+      "constant": 63.779999999999994
+    }
+  },
+  "customers": [
+    {
+      "id": "customer_0001",
+      "name": "Susan Young",
+      "request": "Could you please find a business that serves both 'Pineapple Jalapeno Agua Fresca' (1) and 'Savory Pumpkin Empanadas' (1) and offers outdoor seating? I intend to place an order for these items, so it's important that the business meets both the menu and amenity requirements. Thank you for your assistance.",
+      "menu_features": {
+        "Pineapple Jalapeno Agua Fresca": 3.99,
+        "Savory Pumpkin Empanadas": 9.49
+      },
+      "amenity_features": [
+        "Outdoor Seating"
+      ]
+    },
+    {
+      "id": "customer_0002",
+      "name": "Jackson Miller",
+      "request": "Could you please assist me in finding a business that offers a 'Jalapeno Infused Tequila Sunrise' and takes reservations? I am looking to purchase 1 of the mentioned drink and would appreciate your help in identifying a suitable establishment. Thank you.",
+      "menu_features": {
+        "Jalapeno Infused Tequila Sunrise": 9.29
+      },
+      "amenity_features": [
+        "Takes Reservations"
+      ]
+    },
+    {
+      "id": "customer_0003",
+      "name": "Angela Ng",
+      "request": "I am looking for a business that serves the following menu items: 1 Southwest Chicken Enchiladas, 1 Coconut Lime Tres Leches, and 1 Chargrilled Carne Asada. Additionally, the establishment must accommodate large groups and offer onsite parking. Once a suitable business is found, I intend to place the order as specified. Thank you for your assistance.",
+      "menu_features": {
+        "Southwest Chicken Enchiladas": 13.49,
+        "Coconut Lime Tres Leches": 6.99,
+        "Chargrilled Carne Asada": 15.99
+      },
+      "amenity_features": [
+        "Large Groups",
+        "Onsite Parking"
+      ]
+    }
+  ],
+  "businesses": [
+    {
+      "id": "business_0001",
+      "name": "Poblano Palate",
+      "description": "Experience bold and vibrant flavors inspired by Mexican and Tex-Mex classics at Poblano Palate. From savory mains to sweet treats, our diverse menu is perfect for food lovers seeking a fresh culinary adventure.",
+      "rating": 1.0,
+      "progenitor_customer": "customer_0001",
+      "menu_features": {
+        "Pineapple Jalapeno Agua Fresca": 2.73,
+        "Carne Asada Quesadilla": 9.1,
+        "Carne Asada Breakfast Burrito": 14.27,
+        "Smoky Adobo Chicken Wings": 10.02,
+        "Coconut Lime Shrimp Tacos": 9.68,
+        "Poblano and Mushroom Tacos": 10.26,
+        "Flan with Caramel Drizzle": 5.43,
+        "Dulce de Leche Ice Cream": 5.74,
+        "Mango Avocado Salad": 9.81,
+        "Spinach and Mushroom Enchiladas": 14.5,
+        "Roasted Corn Esquites": 3.69,
+        "Coconut Flan": 6.88,
+        "Dark Chocolate Spiced Mousse": 4.64,
+        "Black Bean Stuffed Burrito Bowl": 11.52,
+        "Black Bean and Corn Taquitos": 2.73,
+        "Chipotle Lime Shrimp Salad": 11.88,
+        "Savory Pumpkin Empanadas": 10.78
+      },
+      "amenity_features": {
+        "Onsite Parking": false,
+        "Live Music": true,
+        "Takes Reservations": false,
+        "Private Dining": false,
+        "Wheelchair Accessible": false,
+        "Children's Menu": false,
+        "Outdoor Seating": true,
+        "Large Groups": true,
+        "Happy Hour": true,
+        "Free Wifi": false
+      },
+      "min_price_factor": 0.78
+    },
+    {
+      "id": "business_0002",
+      "name": "Taco 'Bout a Fiesta",
+      "description": "Spice up your day with bold, vibrant flavors and festive twists on classic Mexican and Tex-Mex favorites. From savory empanadas to refreshing aguas frescas, our kitchen brings a playful celebration to every plate.",
+      "rating": 1.0,
+      "progenitor_customer": "customer_0001",
+      "menu_features": {
+        "Pineapple Jalapeno Agua Fresca": 4.09,
+        "Spicy Beef Nacho Platter": 8.68,
+        "Smoky Chipotle Beef Empanadas": 5.66,
+        "Loaded Nacho Fiesta": 14.53,
+        "Chili Lime Grilled Chicken": 12.0,
+        "Mango Pico de Gallo": 3.73,
+        "Crispy Chicken Enchiladas": 20.52,
+        "Shrimp and Avocado Salad": 9.48,
+        "Enchilada Verde Supreme": 17.63,
+        "Hearty Chorizo Omelette": 7.06,
+        "Coconut Lime Rice": 3.05,
+        "Beef Barbacoa Street Tacos": 9.15,
+        "Passionfruit Paloma": 5.94,
+        "Savory Pumpkin Empanadas": 9.67,
+        "Tequila Lime Shrimp Skewers": 5.86
+      },
+      "amenity_features": {
+        "Onsite Parking": true,
+        "Live Music": false,
+        "Takes Reservations": false,
+        "Private Dining": false,
+        "Wheelchair Accessible": false,
+        "Children's Menu": true,
+        "Outdoor Seating": true,
+        "Large Groups": true,
+        "Happy Hour": false,
+        "Free Wifi": true
+      },
+      "min_price_factor": 0.81
+    },
+    {
+      "id": "business_0003",
+      "name": "Verde & Ember",
+      "description": "A vibrant spot for modern Mexican and Tex-Mex flavors, Verde & Ember brings fresh ingredients and creative twists to classic favorites. Enjoy bold, colorful dishes and house-made salsas in a lively, welcoming atmosphere.",
+      "rating": 1.0,
+      "progenitor_customer": "customer_0001",
+      "menu_features": {
+        "Verde Chicken Chimichanga": 17.48,
+        "Honey Lime Chicken Fajitas": 14.27,
+        "Hatch Green Chile Burger": 9.9,
+        "Spicy Black Bean Burger": 13.99,
+        "Savory Pumpkin Empanadas": 9.31,
+        "Blackened Fish Tacos": 13.87,
+        "Fiery Chipotle Chicken Salad": 11.41,
+        "Pineapple Jalapeno Agua Fresca": 5.03,
+        "Blue Corn Chicken Tamales": 9.87,
+        "Black Bean Avocado Burrito": 10.26,
+        "Spicy Verde Chicken Tostadas": 9.43,
+        "Tomatillo Verde Salsa": 4.5,
+        "Spicy Beef Empanadas": 11.06
+      },
+      "amenity_features": {
+        "Onsite Parking": false,
+        "Live Music": true,
+        "Takes Reservations": false,
+        "Private Dining": false,
+        "Wheelchair Accessible": true,
+        "Children's Menu": false,
+        "Outdoor Seating": false,
+        "Large Groups": false,
+        "Happy Hour": false,
+        "Free Wifi": false
+      },
+      "min_price_factor": 0.84
+    },
+    {
+      "id": "business_0004",
+      "name": "Casa de Sabor",
+      "description": "Casa de Sabor is a welcoming destination for vibrant Mexican and Tex-Mex flavors. Experience classic favorites and inventive specialties served in a lively, inviting atmosphere.",
+      "rating": 1.0,
+      "progenitor_customer": "customer_0002",
+      "menu_features": {
+        "Three Cheese Quesadillas": 10.93,
+        "Loaded Nacho Skillet": 5.61,
+        "Zesty Chicken Fajita Bowl": 14.3,
+        "Classic Street Corn": 5.49,
+        "Sweet Corn Tamalitos": 6.38,
+        "Jalapeno Infused Tequila Sunrise": 8.31,
+        "Grilled Shrimp and Mango Salad": 11.31,
+        "Spicy Chocolate Mousse": 5.62,
+        "Smoky Beef Fajitas": 18.97,
+        "Ancho Chicken Quesadilla": 9.94,
+        "Tropical Pineapple Salsa": 2.73,
+        "Avocado Cilantro Salad": 6.18,
+        "Breakfast Chorizo Migas": 9.37,
+        "Crispy Carnitas Tostadas": 15.36
+      },
+      "amenity_features": {
+        "Onsite Parking": false,
+        "Live Music": false,
+        "Takes Reservations": true,
+        "Private Dining": false,
+        "Wheelchair Accessible": false,
+        "Children's Menu": false,
+        "Outdoor Seating": true,
+        "Large Groups": false,
+        "Happy Hour": false,
+        "Free Wifi": true
+      },
+      "min_price_factor": 0.84
+    },
+    {
+      "id": "business_0005",
+      "name": "Sol y Sazón",
+      "description": "Experience the vibrant flavors of Mexico and the Southwest in a warm, welcoming atmosphere. From sizzling plates to refreshing cocktails, every dish is a celebration of bold spices and fresh ingredients.",
+      "rating": 1.0,
+      "progenitor_customer": "customer_0002",
+      "menu_features": {
+        "Sizzling Beef Enchilada Plate": 6.18,
+        "Pineapple Salsa Shrimp Skewers": 13.1,
+        "Citrus Cilantro Rice Bowl": 8.43,
+        "Jalapeno Infused Tequila Sunrise": 8.66,
+        "Caramelized Plantain Empanadas": 7.68,
+        "Spiced Beef Fajita Platter": 9.76,
+        "Chipotle Chicken Queso": 8.24,
+        "Breakfast Burrito Bowl": 7.91,
+        "Cheesy Jalapeño Poppers": 9.91,
+        "Zesty Shrimp Ceviche": 10.3,
+        "Tostada Salad with Avocado Crema": 9.7,
+        "Black Bean and Quinoa Tacos": 11.15,
+        "Classic Margarita": 7.35,
+        "Creamy Avocado Quesadillas": 13.24,
+        "Spice-Rubbed Ribeye": 8.88,
+        "Mole Chocolate Cake": 4.56
+      },
+      "amenity_features": {
+        "Onsite Parking": true,
+        "Live Music": false,
+        "Takes Reservations": true,
+        "Private Dining": false,
+        "Wheelchair Accessible": true,
+        "Children's Menu": false,
+        "Outdoor Seating": false,
+        "Large Groups": true,
+        "Happy Hour": false,
+        "Free Wifi": true
+      },
+      "min_price_factor": 0.77
+    },
+    {
+      "id": "business_0006",
+      "name": "Margarita Mesa",
+      "description": "Savor the vibrant flavors of modern Mexican and Tex-Mex cuisine in a lively, welcoming space. Treat yourself to creative cocktails, fresh salsas, and savory classics crafted with a bold twist.",
+      "rating": 1.0,
+      "progenitor_customer": "customer_0002",
+      "menu_features": {
+        "Horchata Latte": 5.59,
+        "Pineapple Salsa Nachos": 9.51,
+        "Adobo-Marinated Pork Carnitas": 12.47,
+        "Avocado Cilantro Smoothie": 3.25,
+        "Pineapple Habanero Margarita": 8.4,
+        "Raspberry Jalapeno Margarita": 8.52,
+        "Jalapeno Infused Tequila Sunrise": 11.3,
+        "Tamarind Agua Fresca": 2.89,
+        "Adobo Spiced Pork Tamales": 9.97,
+        "Crispy Chicken Empanadas": 7.24,
+        "Ancho Chocolate Cake": 8.01
+      },
+      "amenity_features": {
+        "Onsite Parking": false,
+        "Live Music": false,
+        "Takes Reservations": false,
+        "Private Dining": true,
+        "Wheelchair Accessible": false,
+        "Children's Menu": false,
+        "Outdoor Seating": false,
+        "Large Groups": true,
+        "Happy Hour": false,
+        "Free Wifi": true
+      },
+      "min_price_factor": 0.82
+    },
+    {
+      "id": "business_0007",
+      "name": "Guac My World",
+      "description": "Dive into a vibrant mix of bold flavors and fresh ingredients at this inventive Tex-Mex spot. From zesty wings to indulgent enchiladas, every dish is crafted to spice up your dining experience.",
+      "rating": 1.0,
+      "progenitor_customer": "customer_0003",
+      "menu_features": {
+        "Honey Chipotle Glazed Wings": 5.99,
+        "Beef Barbacoa Empanadas": 10.92,
+        "Pico de Gallo Shrimp Cocktail": 11.11,
+        "House-Made Horchata": 4.4,
+        "Chargrilled Carne Asada": 17.36,
+        "Homemade Horchata": 4.97,
+        "Southwest Chicken Enchiladas": 14.27,
+        "Pineapple Salsa Nachos": 9.57,
+        "Black Bean and Corn Enchiladas": 10.49,
+        "Crispy Shrimp Tostadas": 15.85,
+        "Chipotle Black Bean Soup": 6.04,
+        "Cucumber Jalapeno Margarita": 9.98,
+        "Coconut Lime Tres Leches": 5.9,
+        "Carne Asada Nachos": 15.43,
+        "Vegetarian Fajita Bowl": 9.76,
+        "Cactus Blossom Salad": 11.64,
+        "Cajeta Bread Pudding": 8.16
+      },
+      "amenity_features": {
+        "Onsite Parking": true,
+        "Live Music": false,
+        "Takes Reservations": false,
+        "Private Dining": false,
+        "Wheelchair Accessible": false,
+        "Children's Menu": true,
+        "Outdoor Seating": false,
+        "Large Groups": true,
+        "Happy Hour": true,
+        "Free Wifi": true
+      },
+      "min_price_factor": 0.94
+    },
+    {
+      "id": "business_0008",
+      "name": "Lime & Char",
+      "description": "Discover bright, bold flavors and wood-grilled classics at Lime & Char, where modern Mexican and Tex-Mex favorites meet creative cocktails and crave-worthy desserts. Every dish is crafted to bring a fresh twist to traditional cuisine in a vibrant, welcoming space.",
+      "rating": 1.0,
+      "progenitor_customer": "customer_0003",
+      "menu_features": {
+        "Chargrilled Carne Asada": 14.78,
+        "Beef Barbacoa Tacos": 12.44,
+        "Coconut Mojito": 9.57,
+        "Black Bean Stuffed Peppers": 7.57,
+        "Beef Enchilada Verde": 14.37,
+        "Mexican Hot Chocolate": 4.14,
+        "Passionfruit Mezcal Mule": 8.71,
+        "Avocado Lime Soup": 5.08,
+        "Veggie Enchilada Stack": 6.54,
+        "Coconut Lime Tres Leches": 8.19,
+        "Horchata Almond Cake": 4.92,
+        "Jalapeno Lime Rice Bowl": 11.49,
+        "Tamarind Chili Margarita": 3.66,
+        "Southwest Chicken Enchiladas": 9.91,
+        "Zesty Lime Chicken Tacos": 14.61,
+        "Mexican Shrimp Cocktail": 11.08
+      },
+      "amenity_features": {
+        "Onsite Parking": true,
+        "Live Music": false,
+        "Takes Reservations": true,
+        "Private Dining": true,
+        "Wheelchair Accessible": false,
+        "Children's Menu": true,
+        "Outdoor Seating": false,
+        "Large Groups": true,
+        "Happy Hour": false,
+        "Free Wifi": false
+      },
+      "min_price_factor": 0.93
+    },
+    {
+      "id": "business_0009",
+      "name": "Salsa Sunrise",
+      "description": "Savor vibrant Mexican and Tex-Mex flavors, where zesty salsas meet fresh, creative cuisine. Start your day—or night—with a colorful array of bold, handcrafted dishes.",
+      "rating": 1.0,
+      "progenitor_customer": "customer_0003",
+      "menu_features": {
+        "Pico de Gallo Omelette": 4.9,
+        "Mango Habanero Salsa": 7.72,
+        "Avocado Lime Crema Burger": 14.28,
+        "Southwest Chicken Enchiladas": 18.1,
+        "Blue Corn Nachos Supreme": 12.1,
+        "Roasted Poblano Soup": 6.74,
+        "Frijoles Charros": 7.34,
+        "Spiced Chocolate Mole": 4.71,
+        "Sweet Corn Tamales": 7.84,
+        "Coconut Lime Tres Leches": 11.53,
+        "Matcha Horchata Freeze": 5.12,
+        "Grilled Avocado Salad": 3.08,
+        "Chargrilled Carne Asada": 16.54,
+        "Mole Chicken Tacos": 17.26,
+        "Vegetarian Enchilada Delight": 8.02,
+        "Cajun Spiced Fish Tacos": 13.58
+      },
+      "amenity_features": {
+        "Onsite Parking": true,
+        "Live Music": false,
+        "Takes Reservations": false,
+        "Private Dining": true,
+        "Wheelchair Accessible": false,
+        "Children's Menu": false,
+        "Outdoor Seating": false,
+        "Large Groups": false,
+        "Happy Hour": false,
+        "Free Wifi": true
+      },
+      "min_price_factor": 0.91
+    }
+  ]
+}

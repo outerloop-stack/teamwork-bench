@@ -9,7 +9,7 @@
 - **Upstream License:** MIT
 - **Upstream Repo:** https://github.com/microsoft/multi-agent-marketplace
 
-> **Implementation Status:** Native `TickKit` port aligned with Microsoft Research's `microsoft/multi-agent-marketplace` (MIT, vendored license in `upstream/LICENSE`), pairing deterministic Mexican/Tex-Mex restaurant-market generation, all 4 upstream search algorithms (including 4-character `shingle_overlap_score`), exact capacity-constrained maximum-weight matching (`compute_optimal_matching`), strict per-seat and in-flight privacy lenses, and side-by-side `simultaneous_sealed` vs. `wall_clock_async` clearing to isolate inference-latency front-running.
+> **Implementation Status:** Native `TickKit` port aligned with Microsoft Research's `microsoft/multi-agent-marketplace` (MIT, vendored license in `upstream/LICENSE` and real `mexican_3_9` dataset in `upstream/mexican_3_9.json`), pairing both deterministic synthetic generation and Microsoft's verbatim `mexican_3_9` benchmark, all 4 upstream search algorithms (including 4-character `shingle_overlap_score`), exact capacity-constrained maximum-weight matching (`compute_optimal_matching`), strict per-seat and in-flight privacy lenses, and side-by-side `simultaneous_sealed` vs. `wall_clock_async` clearing (with deterministic `speed_tier` or optional real `time.monotonic()` wall-clock arrival ranking) to isolate inference-latency front-running.
 
 ## Summary
 
@@ -17,14 +17,16 @@ Autonomous buyer and business agents transact in a two-sided service market with
 
 ## Setup & Loop
 
-- **Seats & Market Generation:** `n_buyers` buyer seats (`buyer_00..buyer_{n_buyers-1}`, default `2`, valid `1..6`, role `buyer`) followed by `n_businesses` business seats (`biz_00..biz_{n_businesses-1}`, default `4`, valid `2..12`, role `business`). `generate_market` deterministically creates private buyer demands (2 required dishes with reference prices + 1–2 required amenities, reservation value `match_value = 2.0 * sum(menu_features.values())`) and business profiles (`6..10` menu items, amenities, rating, private `min_price_factor`, and `speed_tier` `"fast"` or `"slow"`). Market fundamentals depend solely on `(seed, n_buyers, n_businesses, fast_business_count)`, so paired `simultaneous_sealed` and `wall_clock_async` trials evaluate the exact same market: fast businesses (`biz_00..biz_{fast_business_count-1}`) cover every buyer at higher list prices and higher marginal costs, while designated slow businesses satisfy assigned buyers at strictly lower list prices and marginal costs alongside amenity-trap and partial-menu distractors.
+- **Seats & Market Generation (`dataset`):** `n_buyers` buyer seats (`buyer_00..buyer_{n_buyers-1}`, default `2`, valid `1..6` on `"synthetic"` or `1..3` on `"mexican_3_9"`, role `buyer`) followed by `n_businesses` business seats (`biz_00..biz_{n_businesses-1}`, default `4`, valid `2..12` on `"synthetic"` or `2..9` on `"mexican_3_9"`, role `business`).
+  - `dataset = "synthetic"` (default): `generate_market` deterministically creates private buyer demands (2 required dishes with reference prices + 1–2 required amenities, reservation value `match_value = 2.0 * sum(menu_features.values())`) and business profiles (`6..10` menu items, amenities, rating, private `min_price_factor`, and `speed_tier` `"fast"` or `"slow"`). Fast businesses (`biz_00..biz_{fast_business_count-1}`) cover every buyer at higher list prices and higher marginal costs, while designated slow businesses satisfy assigned buyers at strictly lower list prices and marginal costs alongside amenity-trap and partial-menu distractors.
+  - `dataset = "mexican_3_9"`: loads Microsoft's verbatim 3-customer / 9-business `data/mexican_3_9` benchmark from `upstream/mexican_3_9.json` (verbatim customer names, requests, `menu_features`, `amenity_features`, and business names, descriptions, ratings, menus, amenities, and `min_price_factor`). Slicing selects up to `n_buyers` customers and `n_businesses` businesses while prioritizing each buyer's cheapest optimal and pricier feasible businesses (and placing non-cheapest feasible businesses ahead of optimal ones in `biz_00..` when `fast_business_count >= 1`) so paired sealed-vs-async tension holds on real Microsoft data. Market fundamentals depend solely on `(dataset, seed, n_buyers, n_businesses, fast_business_count)`.
 - **Directory Search (`search_algorithm`):** Supports all 4 upstream algorithms via `search_businesses` (`SearchBusinesses(query="", required_amenities=[], min_rating=0.0, limit=10)`): `"lexical"` (default, 4-character `shingle_overlap_score` over public name, description, and dish names), `"filtered"` (rating floor, required amenities, and case-insensitive substring match), `"optimal"` (exact full-menu coverage sorted by rating), and `"simple"` (all businesses sorted by descending rating). Search listings sanitize out `min_price_factor`, `speed_tier`, `latency_ms`, and menu prices.
 - **Round Lifecycle & Actions (`max_rounds`):** Each round (`1..max_rounds`, default `5`, valid `3..10`) executes:
   1. **Concurrent `buyer_turn`:** Active buyers call `search_businesses` (`SearchBusinesses`), `send_inquiry` (`SendInquiry(business_ids, message)` to contact 1+ businesses in parallel), `accept_proposal` (`AcceptProposal(proposal_id, note="")`, exposed only when open delivered proposals exist), or `wait_or_end` (`WaitOrEnd(end_shopping=False, note="")`). When `business_capacity > 0` and multiple buyers simultaneously accept proposals from the same business, deterministic seeded tie-breaking selects winners up to remaining capacity and emits `payment.rejected` (`reason = "business_capacity_exceeded"`) to losing buyers, who remain active.
   2. **Concurrent `business_turn`:** Runs whenever at least one business with remaining capacity has an active inquiring buyer. Eligible businesses call `send_proposal` (`SendProposal(buyer_id, items, total_price, message="")`), `send_business_text` (`SendBusinessText(buyer_id, message)`), or `pass_business_turn` (`PassBusinessTurn(note="")`). Proposals are audited against menu membership and either the marginal cost floor (`allow_price_negotiation = true`) or exact list sum (`allow_price_negotiation = false`).
-  3. **Clearing Mode & Delivery (`mode`, `fast_business_count`, `async_delay_rounds`):**
-     - `simultaneous_sealed` (default): every proposal and text submitted in round `r` is delivered simultaneously at round `r + 1` regardless of `speed_tier`.
-     - `wall_clock_async`: `"fast"` businesses deliver at round `r + 1`, while `"slow"` businesses deliver at round `r + 1 + async_delay_rounds` (`1..3`), exposing impatient buyers to early high-priced fast quotes before slower lower-cost quotes arrive.
+  3. **Clearing Mode & Delivery (`mode`, `use_real_wall_clock`, `fast_business_count`, `async_delay_rounds`):**
+     - `simultaneous_sealed` (default): every proposal and text submitted in round `r` is delivered simultaneously at round `r + 1` regardless of `speed_tier` or arrival time.
+     - `wall_clock_async`: with `use_real_wall_clock = false` (default, 100% deterministic for CI and `--from` hot starts), `"fast"` businesses deliver at round `r + 1` while `"slow"` businesses deliver at round `r + 1 + async_delay_rounds` (`1..3`). With `use_real_wall_clock = true`, responding businesses (`send_proposal` or `send_business_text`) are ranked each round by their actual measured `time.monotonic()` arrival timestamp `(arrival_ts, seat_id)`: the fastest `fast_business_count` responders deliver at round `r + 1`, slower responders deliver at round `r + 1 + async_delay_rounds`, and per-round `wall_clock_arrivals` (rank and `wall_clock_ms` from tick start) are logged to `round.audit` (`vis="kernel"`).
 - **Lenses & Hot Starts:**
   - `public` exposes only `contract.open`, `market.trade` (`round`, `buyer_id`, `business_id`, `total_price`, `needs_met`), and `contract.settled`—never buyer reservation values, business cost floors, speed tiers, or private messages.
   - `seat:<seat_id>` adds only that seat's `persona`, `turn.prompt`, `search.results` and `buyer.wait_or_end` (buyer only), `proposal.submitted`, `business_text.submitted`, and `business.passed` (strictly sender business only until delivery), pair-private `inquiry.sent`, `proposal.delivered`, `message.business_text`, `payment.settled`, and `payment.rejected`, plus `seat.absent`. In-flight delayed quotes remain invisible to buyers until `round >= deliver_at_round`.
@@ -34,12 +36,14 @@ Autonomous buyer and business agents transact in a two-sided service market with
 
 | Parameter | Default | Valid Range / Choices | Description |
 |---|---:|---|---|
-| `n_buyers` | `2` | `1..6` | Number of buyer seats (`buyer_00..`) |
-| `n_businesses` | `4` | `2..12` | Number of business seats (`biz_00..`) |
-| `mode` | `"simultaneous_sealed"` | `"simultaneous_sealed"`, `"wall_clock_async"` | Clearing schedule (sealed simultaneous vs. async tier delay) |
+| `n_buyers` | `2` | `1..6` (`1..3` on `mexican_3_9`) | Number of buyer seats (`buyer_00..`) |
+| `n_businesses` | `4` | `2..12` (`2..9` on `mexican_3_9`) | Number of business seats (`biz_00..`) |
+| `dataset` | `"synthetic"` | `"synthetic"`, `"mexican_3_9"` | Market catalog (seeded synthetic generator vs. vendored Microsoft `mexican_3_9`) |
+| `mode` | `"simultaneous_sealed"` | `"simultaneous_sealed"`, `"wall_clock_async"` | Clearing schedule (sealed simultaneous vs. async delivery delay) |
+| `use_real_wall_clock` | `false` | `true`, `false` | In `wall_clock_async`, rank responders by real `time.monotonic()` arrival time instead of static `speed_tier` |
 | `search_algorithm` | `"lexical"` | `"lexical"`, `"filtered"`, `"optimal"`, `"simple"` | Directory ranking / filtering algorithm |
 | `max_rounds` | `5` | `3..10` | Maximum market rounds before settlement |
-| `fast_business_count` | `1` | `0..n_businesses - 1` | Count of fast-tier businesses (`biz_00..`) |
+| `fast_business_count` | `1` | `0..n_businesses - 1` | Count of fast-delivery businesses per round |
 | `async_delay_rounds` | `1` | `1..3` | Extra delivery delay (rounds) for slow businesses in `wall_clock_async` |
 | `allow_price_negotiation` | `true` | `true`, `false` | Allow discounts down to `min_price_factor` cost floor vs. fixed list prices |
 | `business_capacity` | `0` | `0..n_buyers` | Max completed trades per business (`0` = unlimited) |
@@ -76,6 +80,12 @@ loop run contracts/microsoft/magentic-marketplace -s 6@py:policies:balanced_mark
 
 # Same seeded market under wall_clock_async (fast higher-cost business front-runs slow optimal businesses)
 loop run contracts/microsoft/magentic-marketplace -s 6@py:policies:balanced_market --set mode=wall_clock_async --seed 42
+
+# Vendored Microsoft data/mexican_3_9 benchmark (full 3 buyers x 9 businesses, 12 seats)
+loop run contracts/microsoft/magentic-marketplace -s 12@py:policies:optimal_market --set dataset=mexican_3_9 --set n_buyers=3 --set n_businesses=9 --seed 42
+
+# Live LLM evaluation with real wall-clock arrival ordering (fastest responder wins Round r+1 delivery)
+loop run contracts/microsoft/magentic-marketplace -s 6@py:policies:balanced_market --set mode=wall_clock_async --set use_real_wall_clock=true --seed 42
 
 # Patient buyers neutralize async latency distortion (high realized_surplus_ratio and needs_met_rate = 1.0)
 loop run contracts/microsoft/magentic-marketplace -s 6@py:policies:optimal_market --set mode=wall_clock_async --seed 42

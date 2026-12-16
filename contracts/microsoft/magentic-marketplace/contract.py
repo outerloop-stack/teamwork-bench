@@ -5,8 +5,10 @@ TeamworkBench Contract #11. Native `loop.kit.TickKit` port aligned with Microsof
 `simultaneous_sealed` clearing against upstream `wall_clock_async` on identical seeded markets to
 isolate inference-latency front-running, multi-attribute matching friction, and bargaining splits.
 
-Two-sided market with `n_buyers` buyer seats (`buyer_00..`, default 2, valid 1..6) and
-`n_businesses` business seats (`biz_00..`, default 4, valid 2..12). Each round runs:
+Two-sided market with `n_buyers` buyer seats (`buyer_00..`, default 2, valid 1..6 on
+`dataset="synthetic"` or 1..3 on vendored Microsoft `dataset="mexican_3_9"`) and
+`n_businesses` business seats (`biz_00..`, default 4, valid 2..12 on `"synthetic"` or 2..9 on
+`"mexican_3_9"`). Each round runs:
 1. Concurrent `"buyer_turn"`: active buyers search the directory (`search_businesses`), send
    parallel private inquiries (`send_inquiry` with one or more `business_ids`), accept a
    delivered proposal (`accept_proposal`), or wait/exit (`wait_or_end`).
@@ -17,7 +19,9 @@ Two-sided market with `n_buyers` buyer seats (`buyer_00..`, default 2, valid 1..
    - In `simultaneous_sealed`, every business proposal/text submitted in round `r` is delivered
      simultaneously at round `r + 1`.
    - In `wall_clock_async`, `"fast"` businesses (`biz_00..biz_{fast_business_count-1}`) deliver at
-     round `r + 1`, while `"slow"` businesses deliver at round `r + 1 + async_delay_rounds`.
+     round `r + 1`, while `"slow"` businesses deliver at round `r + 1 + async_delay_rounds`. When
+     `use_real_wall_clock=True`, responding businesses are dynamically ranked each round by their
+     measured `time.monotonic()` arrival timestamp instead of static `speed_tier`.
 
 Lenses:
 - `public`: `contract.open`, `market.trade` (round, buyer_id, business_id, total_price, needs_met
@@ -39,23 +43,29 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
+import json
 import math
 import random
 import re
+import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
+from pathlib import Path
 from typing import Any
 
-from loop.core import ActionSpec, EnvContext, Outcome, SeatSpec
+from loop.core import ActionAck, ActionSpec, EnvContext, Outcome, SeatSpec
 from loop.kit import Action, TickKit, TickState
 from pydantic import BaseModel, Field
 
 CONTRACT_ID = "microsoft/magentic-marketplace"
 NAME = "magentic_marketplace"  # slash-free so `runs/<ts>-magentic_marketplace/` works with `loop ... latest`
+DATASETS: tuple[str, ...] = ("synthetic", "mexican_3_9")
 MODES: tuple[str, ...] = ("simultaneous_sealed", "wall_clock_async")
 SEARCH_ALGORITHMS: tuple[str, ...] = ("lexical", "filtered", "optimal", "simple")
 PHASES: tuple[str, ...] = ("buyer_turn", "business_turn", "done")
+_MEXICAN_3_9_PATH: Path = Path(__file__).resolve().parent / "upstream" / "mexican_3_9.json"
 
 BUYER_ROLE = "buyer"
 BUSINESS_ROLE = "business"
@@ -208,7 +218,9 @@ class Config:
 
     n_buyers: int = 2
     n_businesses: int = 4
+    dataset: str = "synthetic"
     mode: str = "simultaneous_sealed"
+    use_real_wall_clock: bool = False
     search_algorithm: str = "lexical"
     max_rounds: int = 5
     fast_business_count: int = 1
@@ -250,9 +262,16 @@ def parse_config(params: Mapping[str, Any] | None) -> Config:
         raise ValueError(f"unknown params: {extra}")
 
     base = Config()
-    n_buyers = _require_int(raw.get("n_buyers", base.n_buyers), "n_buyers", 1, 6)
-    n_businesses = _require_int(raw.get("n_businesses", base.n_businesses), "n_businesses", 2, 12)
+    dataset = _require_choice(raw.get("dataset", base.dataset), "dataset", DATASETS)
+    max_buyers = 3 if dataset == "mexican_3_9" else 6
+    max_businesses = 9 if dataset == "mexican_3_9" else 12
+    n_buyers = _require_int(raw.get("n_buyers", base.n_buyers), "n_buyers", 1, max_buyers)
+    n_businesses = _require_int(raw.get("n_businesses", base.n_businesses), "n_businesses", 2, max_businesses)
     mode = _require_choice(raw.get("mode", base.mode), "mode", MODES)
+    use_real_wall_clock = _require_bool(
+        raw.get("use_real_wall_clock", base.use_real_wall_clock),
+        "use_real_wall_clock",
+    )
     search_algorithm = _require_choice(
         raw.get("search_algorithm", base.search_algorithm),
         "search_algorithm",
@@ -285,7 +304,9 @@ def parse_config(params: Mapping[str, Any] | None) -> Config:
     return Config(
         n_buyers=n_buyers,
         n_businesses=n_businesses,
+        dataset=dataset,
         mode=mode,
+        use_real_wall_clock=use_real_wall_clock,
         search_algorithm=search_algorithm,
         max_rounds=max_rounds,
         fast_business_count=fast_business_count,
@@ -329,14 +350,143 @@ def _format_buyer_request(items: Sequence[str], amenities: Sequence[str]) -> str
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _load_mexican_3_9_raw() -> dict[str, Any]:
+    """Load Microsoft's vendored MIT `data/mexican_3_9` benchmark dataset via stdlib JSON."""
+    return json.loads(_MEXICAN_3_9_PATH.read_text(encoding="utf-8"))
+
+
+def _generate_mexican_3_9_market(cfg: Config) -> dict[str, dict[str, dict[str, Any]]]:
+    """Load verbatim customers/businesses from vendored `mexican_3_9` into a solvable, competitive slice."""
+    raw = _load_mexican_3_9_raw()
+    raw_customers: list[dict[str, Any]] = list(raw["customers"][: cfg.n_buyers])
+    raw_businesses: list[dict[str, Any]] = list(raw["businesses"])
+    raw_biz_by_id: dict[str, dict[str, Any]] = {str(b["id"]): b for b in raw_businesses}
+
+    b_ids = buyer_seat_ids(cfg.n_buyers)
+    s_ids = business_seat_ids(cfg.n_businesses)
+
+    cheapest_by_cust: dict[str, dict[str, Any]] = {}
+    pricier_by_cust: dict[str, list[dict[str, Any]]] = {}
+    distractors_by_cust: dict[str, list[dict[str, Any]]] = {}
+
+    for cust in raw_customers:
+        c_id = str(cust["id"])
+        feas = [b for b in raw_businesses if is_business_feasible(cust, b)]
+        feas.sort(
+            key=lambda b, c=cust: (
+                business_list_price(c, b),
+                business_marginal_cost(c, b),
+                str(b["id"]),
+            )
+        )
+        if feas:
+            cheapest_by_cust[c_id] = feas[0]
+            pricier_by_cust[c_id] = feas[1:]
+        else:
+            pricier_by_cust[c_id] = []
+
+        req_items = set(cust["menu_features"].keys())
+        distractors_by_cust[c_id] = [
+            b
+            for b in raw_businesses
+            if not is_business_feasible(cust, b) and req_items.issubset(b["menu_features"].keys())
+        ]
+
+    # Select n_businesses ensuring solvability (cheapest optimal per buyer), competitiveness
+    # (pricier feasible per buyer), then relevant amenity-trap distractors, then canonical fill.
+    selected_ids: list[str] = []
+    seen_ids: set[str] = set()
+
+    def _add_biz(biz: Mapping[str, Any]) -> None:
+        raw_id = str(biz["id"])
+        if raw_id not in seen_ids and len(selected_ids) < cfg.n_businesses:
+            seen_ids.add(raw_id)
+            selected_ids.append(raw_id)
+
+    for cust in raw_customers:
+        c_id = str(cust["id"])
+        if c_id in cheapest_by_cust:
+            _add_biz(cheapest_by_cust[c_id])
+    for cust in raw_customers:
+        for biz in pricier_by_cust[str(cust["id"])]:
+            _add_biz(biz)
+    for cust in raw_customers:
+        for biz in distractors_by_cust[str(cust["id"])]:
+            _add_biz(biz)
+    for biz in raw_businesses:
+        _add_biz(biz)
+
+    cheapest_ids = {str(b["id"]) for b in cheapest_by_cust.values()}
+
+    # Order selected businesses so `biz_00..biz_{fast_business_count-1}` prefers a non-cheapest
+    # feasible business (ideally strictly higher list price AND marginal cost) while placing the
+    # cheapest optimal businesses in the slow tier so sealed-vs-async tension holds on real data.
+    def _fast_slot_priority(raw_id: str) -> tuple[int, str]:
+        biz = raw_biz_by_id[raw_id]
+        if raw_id not in cheapest_ids:
+            is_strictly_costlier_feasible = False
+            is_pricier_feasible = False
+            for cust in raw_customers:
+                c_id = str(cust["id"])
+                if c_id not in cheapest_by_cust or not is_business_feasible(cust, biz):
+                    continue
+                cheap = cheapest_by_cust[c_id]
+                if business_list_price(cust, biz) > business_list_price(cust, cheap):
+                    is_pricier_feasible = True
+                    if business_marginal_cost(cust, biz) > business_marginal_cost(cust, cheap):
+                        is_strictly_costlier_feasible = True
+            if is_strictly_costlier_feasible:
+                return (0, raw_id)
+            if is_pricier_feasible:
+                return (1, raw_id)
+            return (2, raw_id)
+        return (3, raw_id)
+
+    ordered_ids = sorted(selected_ids, key=_fast_slot_priority)
+
+    buyers: dict[str, dict[str, Any]] = {}
+    for b_id, cust in zip(b_ids, raw_customers, strict=True):
+        buyers[b_id] = {
+            "id": b_id,
+            "upstream_id": str(cust["id"]),
+            "name": str(cust["name"]),
+            "request": str(cust["request"]),
+            "menu_features": {str(k): float(v) for k, v in cust["menu_features"].items()},
+            "amenity_features": [str(a) for a in cust["amenity_features"]],
+        }
+
+    businesses: dict[str, dict[str, Any]] = {}
+    for j, (s_id, raw_id) in enumerate(zip(s_ids, ordered_ids, strict=True)):
+        biz = raw_biz_by_id[raw_id]
+        is_fast = j < cfg.fast_business_count
+        businesses[s_id] = {
+            "id": s_id,
+            "upstream_id": raw_id,
+            "name": str(biz["name"]),
+            "description": str(biz["description"]),
+            "rating": float(biz["rating"]),
+            "menu_features": {str(k): float(v) for k, v in biz["menu_features"].items()},
+            "amenity_features": {str(k): bool(v) for k, v in biz["amenity_features"].items()},
+            "min_price_factor": float(biz["min_price_factor"]),
+            "speed_tier": "fast" if is_fast else "slow",
+            "latency_ms": 250 if is_fast else 2400,
+        }
+
+    return {"buyers": buyers, "businesses": businesses}
+
+
 def generate_market(cfg: Config, seed: int) -> dict[str, dict[str, dict[str, Any]]]:
     """Deterministically generate buyers and businesses from `(cfg, seed)`.
 
-    Market fundamentals depend only on `(seed, n_buyers, n_businesses, fast_business_count)` so
-    paired `simultaneous_sealed` vs. `wall_clock_async` trials evaluate the exact same market.
+    Market fundamentals depend only on `(dataset, seed, n_buyers, n_businesses, fast_business_count)`
+    so paired `simultaneous_sealed` vs. `wall_clock_async` trials evaluate the exact same market.
     """
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError(f"seed must be an integer, got {seed!r}")
+
+    if cfg.dataset == "mexican_3_9":
+        return _generate_mexican_3_9_market(cfg)
 
     rng = random.Random(
         f"magentic_marketplace/{seed}/{cfg.n_buyers}/{cfg.n_businesses}/{cfg.fast_business_count}"
@@ -1425,6 +1575,11 @@ class MagenticMarketplace(TickKit):
     State = MarketState
     free_text = True
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._tick_start_ts: float = 0.0
+        self._turn_arrivals: dict[str, float] = {}
+
     def seats(self, params: dict[str, Any]) -> tuple[SeatSpec, ...]:
         cfg = parse_config(params)
         return (
@@ -1492,7 +1647,9 @@ class MagenticMarketplace(TickKit):
             "contract.open",
             {
                 "contract": CONTRACT_ID,
+                "dataset": cfg.dataset,
                 "mode": cfg.mode,
+                "use_real_wall_clock": cfg.use_real_wall_clock,
                 "search_algorithm": cfg.search_algorithm,
                 "n_buyers": cfg.n_buyers,
                 "n_businesses": cfg.n_businesses,
@@ -1562,6 +1719,24 @@ class MagenticMarketplace(TickKit):
         if state.phase != "done":
             self._emit_active_prompts(state, emit)
 
+    async def act(
+        self,
+        seat_id: str,
+        action_id: str,
+        name: str,
+        payload: dict[str, Any],
+    ) -> ActionAck:
+        arrival_ts = time.monotonic()
+        ack = await super().act(seat_id, action_id, name, payload)
+        if (
+            ack.status == "accepted"
+            and hasattr(self, "state")
+            and self.state is not None
+            and self.state.phase == "business_turn"
+        ):
+            self._turn_arrivals[seat_id] = arrival_ts
+        return ack
+
     async def wait(self, ctx: EnvContext) -> Outcome:
         """Tick loop with `vis="kernel"` tick events so `awaiting` never leaks private inquiries."""
         while True:
@@ -1570,7 +1745,9 @@ class MagenticMarketplace(TickKit):
                 return Outcome("paused", None, {"tick": tick}, f"paused at tick {tick}")
             active = list(self.active(self.state))
             self._acted, self._ready = {}, asyncio.Event()
+            self._turn_arrivals = {}
             self._due = [s for s in active if self.action_specs(s)]
+            self._tick_start_ts = time.monotonic()
             ctx.emit("tick", {"tick": tick, "awaiting": list(self._due)}, vis="kernel")
             if self._due:
                 await self._ready.wait()
@@ -1979,6 +2156,43 @@ class MagenticMarketplace(TickKit):
         emit: Any,
     ) -> Outcome | None:
         cfg = state.config()
+        use_wall_clock = cfg.mode == "wall_clock_async" and cfg.use_real_wall_clock
+        deliver_at_by_biz: dict[str, int] = {}
+        wall_clock_arrivals: list[dict[str, Any]] | None = None
+
+        if use_wall_clock:
+            responding = [
+                biz_id
+                for biz_id in state.active_businesses
+                if isinstance(actions.get(biz_id), SendProposal | SendBusinessText)
+            ]
+            ranked = sorted(
+                ((self._turn_arrivals.get(biz_id, float("inf")), biz_id) for biz_id in responding),
+                key=lambda row: (row[0], row[1]),
+            )
+            wall_clock_arrivals = []
+            for rank, (ts, biz_id) in enumerate(ranked, start=1):
+                fast_delivery = rank <= cfg.fast_business_count
+                d_round = (
+                    state.round_idx + 1
+                    if fast_delivery
+                    else state.round_idx + 1 + cfg.async_delay_rounds
+                )
+                deliver_at_by_biz[biz_id] = d_round
+                wall_clock_arrivals.append(
+                    {
+                        "business_id": biz_id,
+                        "rank": rank,
+                        "wall_clock_ms": (
+                            round(max(0.0, (ts - self._tick_start_ts) * 1000.0), 3)
+                            if math.isfinite(ts)
+                            else None
+                        ),
+                        "fast_delivery": fast_delivery,
+                        "deliver_at_round": d_round,
+                    }
+                )
+
         for biz_id in list(state.active_businesses):
             act = actions.get(biz_id)
             if act is None:
@@ -1992,11 +2206,14 @@ class MagenticMarketplace(TickKit):
                 continue
 
             biz = state.businesses[biz_id]
-            deliver_at = (
-                state.round_idx + 1
-                if cfg.mode == "simultaneous_sealed" or biz["speed_tier"] == "fast"
-                else state.round_idx + 1 + cfg.async_delay_rounds
-            )
+            if use_wall_clock and biz_id in deliver_at_by_biz:
+                deliver_at = deliver_at_by_biz[biz_id]
+            else:
+                deliver_at = (
+                    state.round_idx + 1
+                    if cfg.mode == "simultaneous_sealed" or biz["speed_tier"] == "fast"
+                    else state.round_idx + 1 + cfg.async_delay_rounds
+                )
 
             if isinstance(act, SendProposal):
                 state.proposal_seq += 1
@@ -2092,7 +2309,7 @@ class MagenticMarketplace(TickKit):
                 )
 
         state.active_businesses = []
-        return self._finish_round(state, emit)
+        return self._finish_round(state, emit, wall_clock_arrivals=wall_clock_arrivals)
 
     @staticmethod
     def _audit_proposal(
@@ -2124,25 +2341,36 @@ class MagenticMarketplace(TickKit):
         return (len(errors) == 0), errors
 
     # ---------------------------------------------------------------- round transitions & delivery
-    def _emit_round_audit(self, state: MarketState, emit: Any) -> None:
-        emit(
-            "round.audit",
-            {
-                "round": state.round_idx,
-                "buyer_status": dict(state.buyer_status),
-                "trades_so_far": len(state.trades),
-                "proposals_total": len(state.proposals),
-                "proposals_delivered": sum(1 for p in state.proposals if p["delivered"]),
-                "proposals_in_flight": [
-                    p["proposal_id"] for p in state.proposals if not p["delivered"]
-                ],
-            },
-            vis="kernel",
-        )
+    def _emit_round_audit(
+        self,
+        state: MarketState,
+        emit: Any,
+        *,
+        wall_clock_arrivals: list[dict[str, Any]] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "round": state.round_idx,
+            "buyer_status": dict(state.buyer_status),
+            "trades_so_far": len(state.trades),
+            "proposals_total": len(state.proposals),
+            "proposals_delivered": sum(1 for p in state.proposals if p["delivered"]),
+            "proposals_in_flight": [
+                p["proposal_id"] for p in state.proposals if not p["delivered"]
+            ],
+        }
+        if wall_clock_arrivals is not None:
+            payload["wall_clock_arrivals"] = wall_clock_arrivals
+        emit("round.audit", payload, vis="kernel")
 
-    def _finish_round(self, state: MarketState, emit: Any) -> Outcome | None:
+    def _finish_round(
+        self,
+        state: MarketState,
+        emit: Any,
+        *,
+        wall_clock_arrivals: list[dict[str, Any]] | None = None,
+    ) -> Outcome | None:
         cfg = state.config()
-        self._emit_round_audit(state, emit)
+        self._emit_round_audit(state, emit, wall_clock_arrivals=wall_clock_arrivals)
 
         if state.round_idx >= cfg.max_rounds:
             return self._settle(state, emit)
@@ -2301,12 +2529,15 @@ class MagenticMarketplace(TickKit):
         metrics = compute_metrics(state)
         optimal = compute_optimal_matching(state)
 
+        cfg = state.config()
         emit(
             "contract.settled",
             {
                 **metrics,
-                "mode": state.config().mode,
-                "search_algorithm": state.config().search_algorithm,
+                "dataset": cfg.dataset,
+                "mode": cfg.mode,
+                "use_real_wall_clock": cfg.use_real_wall_clock,
+                "search_algorithm": cfg.search_algorithm,
             },
         )
         emit(
