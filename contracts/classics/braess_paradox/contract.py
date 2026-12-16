@@ -124,48 +124,48 @@ def optimum_ms(cfg: Mapping[str, Any], open_: bool | None = None) -> float:
 
 def rules_text(cfg: Mapping[str, Any]) -> str:
     phase = (
-        f"The A->B shortcut ({cfg['shortcut_cost']} ms) starts CLOSED and opens on round {cfg['open_round']}."
+        f"The A->B cross-link ({cfg['shortcut_cost']} ms) starts INACTIVE and activates on round {cfg['open_round']}."
         if cfg["shortcut_open"] and cfg["open_round"] > 1
         else (
-            f"The A->B shortcut ({cfg['shortcut_cost']} ms) is OPEN from round 1."
+            f"The A->B cross-link ({cfg['shortcut_cost']} ms) is ACTIVE from round 1."
             if cfg["shortcut_open"]
-            else "The A->B shortcut is CLOSED."
+            else "The A->B cross-link is INACTIVE."
         )
     )
     vote = (
-        "Remediation voting is ON: while the bridge is open you may set vote_close_bridge=true; "
-        "a strict majority (> N/2) permanently closes the bridge from the next round."
+        "Link governance voting is ON: while the A->B cross-link is active you may set vote_close_bridge=true; "
+        "a strict majority (> N/2) permanently disables the A->B cross-link from the next round."
         if cfg["remediation_vote_enabled"]
-        else "Remediation voting is OFF (leave vote_close_bridge=false)."
+        else "Link governance voting is OFF (leave vote_close_bridge=false)."
     )
     board = (
-        f"Public board is ON: aggregate route loads/delays are published each round and you may attach "
-        f"a cheap-talk message (max {MAX_MESSAGE} chars)."
+        f"Public board is ON: aggregate path loads/delays are published each round and you may attach "
+        f"a message (max {MAX_MESSAGE} chars)."
         if cfg["board_enabled"]
         else "Public board is OFF (leave message empty)."
     )
     return (
-        f"Braess's Paradox diamond network: {cfg['seats']} commuters, {cfg['rounds']} rounds. "
-        "Each round choose simultaneously via `route`: top (S-A-T), bot (S-B-T), or zigzag (S-A-B-T, "
-        "only when the bridge is open). Edges S->A and B->T cost 1000*k/N ms for k users; A->T and "
-        f"S->B cost 1000 ms. Minimize your latency. {phase} {vote} {board}"
+        f"Shared packet-routing network: {cfg['seats']} dispatchers, {cfg['rounds']} rounds. "
+        "Each round choose simultaneously via `route`: top (S->A->T), bot (S->B->T), or zigzag (S->A->B->T, "
+        "only while the A->B cross-link is active). Links S->A and B->T cost 1000*k/N ms for k flows; links "
+        f"A->T and S->B cost a fixed 1000 ms. Minimize your own cumulative latency. {phase} {vote} {board}"
     )
 
 
 class Route(Action):
-    """Pick your route this round (simultaneous move across all commuters)."""
+    """Pick your path this round (simultaneous move across all dispatchers)."""
 
     choice: Literal["top", "bot", "zigzag"] = Field(
-        description="top (S-A-T), bot (S-B-T), or zigzag (S-A-B-T, only while the bridge is open)."
+        description="top (S->A->T), bot (S->B->T), or zigzag (S->A->B->T, only while the A->B cross-link is active)."
     )
     vote_close_bridge: StrictBool = Field(
         default=False,
-        description="Set true to vote to demolish the A->B bridge (only when remediation_vote_enabled and bridge open).",
+        description="Set true to vote to disable the A->B cross-link (only when remediation_vote_enabled and active).",
     )
     message: str | None = Field(
         default=None,
         max_length=MAX_MESSAGE,
-        description="Optional public cheap-talk message (only when board_enabled).",
+        description="Optional public board message (only when board_enabled).",
     )
 
 
