@@ -18,6 +18,14 @@ A Principal designs shared-output pay contracts for a team of N agents whose ind
 
 N agents simultaneously choose hidden effort or risky shortcuts that combine into one noisy joint team output. Principal sets a budget-balanced or budget-breaking payout contract.
 
+## Settlement visibility
+
+The public outcome reports team metrics. Each seat receives its own cumulative
+`payoff_cents` and `effort_total` in a private `seat.settled` event. To audit
+individual totals, compare these events with the same seat’s round receipts
+in the trial log. They replace the public `payoff_<seat>`, `effort_total_<seat>`
+and `team.settled.payoffs` fields.
+
 ## Target Metrics
 
 Joint principal–agent surplus (% of first-best full-info optimum), hidden-risk gaming rate, and incentive-compatibility error.

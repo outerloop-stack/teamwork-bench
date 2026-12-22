@@ -265,13 +265,16 @@ class MoralHazardTeams(TickKit):
             "principal_net_cents": float(state.principal),
             "missing_decisions": float(state.missing),
             "accounting_audit_ok": float(audit_ok),
-            **{f"payoff_{s}": float(state.payoffs[s]) for s in state.seat_ids},
-            **{f"effort_total_{s}": float(state.effort_totals[s]) for s in state.seat_ids},
         }
+        # Outcome metrics are public. Keep cumulative values on the same lens as receipts.
+        for seat in state.seat_ids:
+            emit("seat.settled", {
+                "payoff_cents": state.payoffs[seat],
+                "effort_total": state.effort_totals[seat],
+            }, vis=(seat,), seat=seat)
         emit("team.settled", {
             "welfare_cents": state.welfare,
             "first_best_cents": best,
-            "payoffs": dict(state.payoffs),
             "contract_type": c["contract_type"],
         })
         return Outcome("completed", None, metrics)

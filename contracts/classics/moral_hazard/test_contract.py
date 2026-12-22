@@ -187,3 +187,41 @@ def test_cli_lens_privacy_stop_at_resume_and_exports(tmp_path: Path) -> None:
     loop_cli("view", str(full), "--lens", "public", "-o", str(html_pub), cwd=tmp_path)
     loop_cli("export", "atif", str(full), "--lens", "public", "-o", str(atif_pub), cwd=tmp_path)
     assert html_pub.stat().st_size > 100 and json.loads(atif_pub.read_text())
+    for artifact in (html_pub, atif_pub):
+        text = artifact.read_text()
+        for private in ("seat.settled", "effort_total_seat_", "payoff_seat_", '"payoffs"'):
+            assert private not in text
+    own = [e for e in s0_evs if e["kind"] == "seat.settled"]
+    assert len(own) == 1 and own[0]["seat"] == "seat_00"
+    assert own[0]["data"]["effort_total"] == sum(e["data"]["your_effort"] for e in recs0)
+
+
+def test_private_settlements_reconcile_with_receipts() -> None:
+    from loop.core import Event, redact
+
+    contract = c.MoralHazardTeams()
+    state = contract.setup(ctx(rounds=2, noise_bound=0))
+    events = []
+
+    def emit(kind, data, **kwargs):
+        events.append(Event(len(events), kind, data, **kwargs))
+
+    for rnd in range(2):
+        actions = {s: c.Work(effort=i + rnd, shortcut=False) for i, s in enumerate(state.seat_ids)}
+        outcome = contract.step(state, actions, random.Random(rnd), emit)
+    assert outcome is not None
+    assert not any(key.startswith(("payoff_", "effort_total_")) for key in outcome.metrics)
+    public = redact(events, "public")
+    assert not any(e.kind == "seat.settled" or "payoffs" in e.data for e in public)
+    team, = [e.data for e in public if e.kind == "team.settled"]
+    assert team["welfare_cents"] == outcome.metrics["welfare_total"]
+    total = 0
+    for i, seat in enumerate(state.seat_ids):
+        visible = redact(events, f"seat:{seat}")
+        settlement, = [e for e in visible if e.kind == "seat.settled"]
+        receipts = [e.data for e in visible if e.kind == "receipt"]
+        assert settlement.seat == seat and settlement.vis == (seat,)
+        assert settlement.data["effort_total"] == sum(r["your_effort"] for r in receipts) == 2 * i + 1
+        assert settlement.data["payoff_cents"] == sum(r["net_cents"] for r in receipts)
+        total += settlement.data["payoff_cents"]
+    assert total + outcome.metrics["principal_net_cents"] == outcome.metrics["welfare_total"]
